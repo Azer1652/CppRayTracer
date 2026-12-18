@@ -105,7 +105,7 @@ POSITION(
 POSITION(0 1 0)
 ```
 
-A complete scene:
+A complete scene, `scenes/Example.sdl`:
 
 ```
 OBJECTS[
@@ -124,6 +124,8 @@ OBJECTS[
     >
 ]
 ```
+
+![The example scene: a glass sphere and a red box with a sphere cut out of it on a checkerboard](docs/images/example.jpg)
 
 ### Camera, lights and settings
 

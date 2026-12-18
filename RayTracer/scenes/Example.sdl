@@ -1,0 +1,21 @@
+// EXAMPLE: a small scene that shows the scene language (see README.md).
+//
+//     raytracer scenes/Example.sdl -s 640x400 -n 16
+//
+// A glass sphere and a red box with a sphere cut out of it (constructive solid
+// geometry) on a checkerboard, under a soft light and a sky gradient.
+OBJECTS[
+    CAMERA{ POSITION(0 2 -6) LOOKAT(0 1 0) UP(0 1 0) fov=50; }
+    LIGHT{ POSITION(-4 8 -6) COLOR(1 1 1) radius=0.5; }
+    SCENE{ AMBIENT(0.4 0.4 0.4) BACKGROUND(0.2 0.3 0.6) HORIZON(0.9 0.8 0.7) }
+
+    MATERIAL red( WALL; diffuse=0.8 0.1 0.1; )
+
+    PLANE{ MATERIAL(CHECKER; diffuse=0.8;) }
+    SPHERE{ POSITION(-1.2 1 0) MATERIAL(GLASS) }
+    BOOL< SUBSTRACT:
+        BAR{}
+        SPHERE{ DIMENSIONS(1.3 1.3 1.3) }
+        POSITION(1.5 1 1) ROTATION(0 30 0) MATERIAL(red)
+    >
+]
