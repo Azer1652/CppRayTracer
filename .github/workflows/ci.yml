@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux GCC (with preview window)
+            os: ubuntu-latest
+            cmake_args: -DCMAKE_BUILD_TYPE=Release
+            preview: true
+          - name: Linux Clang + ASan/UBSan
+            os: ubuntu-latest
+            cmake_args: -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_COMPILER=clang++ -DRT_SANITIZE=ON
+          - name: macOS
+            os: macos-latest
+            cmake_args: -DCMAKE_BUILD_TYPE=Release
+          - name: Windows MSVC
+            os: windows-latest
+            cmake_args: ""
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GLUT
+        if: matrix.preview
+        run: sudo apt-get update && sudo apt-get install -y freeglut3-dev
+      - name: Configure
+        run: cmake -S . -B build ${{ matrix.cmake_args }}
+      - name: Build
+        run: cmake --build build --config Release --parallel
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure

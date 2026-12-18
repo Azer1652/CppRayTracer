@@ -1,89 +1,55 @@
-/*
- * Scene.cpp
- *
- *  Created on: 4 Oct 2016
- *      Author: arthu
- */
+#include "Scene.h"
 
-#include "../../hdr/scene/Scene.h"
+namespace rt {
 
-#include "../../hdr/scene/GeoObj.h"
-#include "../../hdr/scene/Light.h"
-#include "../../hdr/scene/Camera.h"
-#include "../../hdr/scene/sdl/Parser.h"
-#include "../../hdr/Tracer.h"
+void Scene::add(std::unique_ptr<Shape> shape) { objects_.push_back(std::move(shape)); }
 
-#include <stdio.h>
-
-Scene::Scene(string fileName, int recursion, int blockSize, bool shadows){
-	this->tracer = new Tracer(this);
-	cam = new Camera();
-	parser = new Parser(this, fileName);
-	ambient = new double[3]{0.8,0.8,0.8};
-	this->recursion=recursion;
-	this->blockSize=blockSize;
-	this->shadows=shadows;
-	if(RayTracer::debug){
-		cout << "numObj: " << objects.size() << endl;
-		cout << "numLights: " << lights.size() << endl;
-		cout << "cam loc: " << cam->pos[0] << ", " << cam->pos[1] << ", " << cam->pos[2] << endl;
-		cout << "cam lookAt: " << cam->lookAt[0] << ", " << cam->lookAt[1] << ", " << cam->lookAt[2] << endl;
-	}
+void Scene::build() {
+    bounded_.clear();
+    unbounded_.clear();
+    std::vector<AABB> boxes;
+    for (const auto& obj : objects_) {
+        const AABB b = obj->bounds();
+        if (b.empty()) continue;
+        if (b.finite()) {
+            bounded_.push_back(obj.get());
+            boxes.push_back(b);
+        } else {
+            unbounded_.push_back(obj.get());
+        }
+    }
+    bvh_.build(boxes);
 }
 
-Scene::~Scene() {
-	// TODO Auto-generated destructor stub
-	delete[] ambient;
-	delete tracer;
-	delete parser;
-	for(Light* light : lights)
-		delete light;
-	lights.clear();
-	for(GeoObj* obj : objects)
-			delete obj;
-	objects.clear();
+bool Scene::intersect(const Ray& ray, double tmin, double tmax, SurfaceHit& hit) const {
+    bool found = bvh_.closest(ray, tmin, tmax, [&](uint32_t index, double lo, double& hi) {
+        SurfaceHit h;
+        if (!bounded_[index]->intersect(ray, lo, hi, h)) return false;
+        hi = h.t;
+        hit = h;
+        return true;
+    });
+    for (const Shape* s : unbounded_) {
+        SurfaceHit h;
+        if (s->intersect(ray, tmin, tmax, h)) {
+            tmax = h.t;
+            hit = h;
+            found = true;
+        }
+    }
+    return found;
 }
 
-void Scene::startTrace(ViewMatrix* matrix){
-	tracer->start(recursion, blockSize, shadows, matrix);
+Color Scene::backgroundColor(const Vec3& dir) const {
+    if (!hasHorizon) return background;
+    const double t = std::clamp(dir.y, 0.0, 1.0);
+    return lerp(horizon, background, std::sqrt(t));
 }
 
-double Scene::getRefIndex(){
-	return refIndex;
+size_t Scene::primitiveCount() const {
+    size_t n = 0;
+    for (const auto& obj : objects_) n += obj->primitiveCount();
+    return n;
 }
 
-Tracer* Scene::getTracer(){
-	return tracer;
-}
-
-void Scene::setLocation(double* loc){
-	this->cam->setPos(loc);
-}
-
-void Scene::setLookAt(double* dir){
-	this->cam->setLookAt(dir);
-}
-
-void Scene::setUp(double* up){
-	this->cam->setUp(up);
-}
-
-void Scene::setCamAspect(double asp){
-	this->cam->setAspect(asp);
-}
-
-double* Scene::getAmbient(){
-	return ambient;
-}
-
-vector<Light*>* Scene::getLights(){
-	return &lights;
-}
-
-vector<GeoObj*>* Scene::getObjects(){
-	return &objects;
-}
-
-Camera* Scene::getCam(){
-	return cam;
-}
+}  // namespace rt
