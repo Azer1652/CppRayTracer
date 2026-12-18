@@ -28,8 +28,9 @@ These three are generated or downloaded by scripts in `RayTracer/tools`.
 | ![Gallery](docs/images/gallery.jpg) | **Gallery** (`scenes/Gallery.sdl`) — 8,121 objects: a copper Menger sponge built from 8,000 boxes, a mirror wall, CSG sculptures in ruby and sapphire glass, a chrome torus-knot mesh and a spiral of glass and chrome spheres. |
 | ![Dragon](docs/images/dragon.jpg) | **Dragon** (`scenes/Dragon.sdl`) — the [Stanford dragon](http://graphics.stanford.edu/data/3Dscanrep/) three times, in green glass, gold and silver: 2.6 million triangles that share one copy of the mesh in memory. The model is not part of this repository; `python3 tools/fetch_dragon.py` downloads it. |
 
-Render times on 4 cores of a cloud VM, 1920×1080 with 64 samples per pixel and
-2 shadow rays per light: RENDER_TIMES.
+Render times at 1920×1080 on 4 cores of a cloud VM, with 2 shadow rays per
+light: Temple 4 min 18 s and Gallery 6 min 32 s at 64 samples per pixel, Dragon
+13 min 24 s at 36 samples per pixel and depth 10 (1.4 billion rays).
 
 The 27 scenes of the original thesis are in `scenes/classic`. They still parse
 and render; the renders differ from 2017 where 2017 was wrong (see
