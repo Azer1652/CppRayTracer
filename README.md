@@ -1,2 +1,228 @@
 # CppRayTracer
-Basic Threaded CPU RayTracer
+
+![A sunlit Greek temple on the sea: fluted columns, a reflecting pool, glass lanterns and a gold sphereflake](docs/images/temple.jpg)
+
+A multi-threaded CPU ray tracer with constructive solid geometry, written by
+**Janssens Arthur** as a bachelor thesis (2016–2017) and reworked in 2026. It
+reads scenes in its own small scene language (`.sdl`), traces them with
+Whitted-style recursive ray tracing and writes PNG, JPG, BMP, TGA or PPM images,
+optionally showing the image in a window while it renders.
+
+* Spheres, boxes, cylinders, cones and planes, freely scaled, rotated and moved
+* Constructive solid geometry: union, difference and intersection of any of them, nested as deep as you like
+* Triangle meshes from OBJ and PLY files (the Stanford dragon, 871,414 triangles, renders in seconds)
+* Phong materials with reflection, refraction (Fresnel, total internal reflection), coloured glass and transparent shadows
+* Textures (PNG, JPG, BMP, TGA) with planar, box, spherical and cylindrical mapping, a 3D checkerboard and procedural ripples
+* Anti-aliasing, soft shadows from spherical lights and depth of field
+* A BVH (bounding volume hierarchy) over the scene and inside every mesh
+* Runs on Windows, Linux and macOS; tested with unit tests, scene tests and sanitizers in CI
+
+## The big scenes
+
+One remark on the original thesis was that there were no really big scenes.
+These three are generated or downloaded by scripts in `RayTracer/tools`.
+
+| | |
+|---|---|
+| ![Temple](docs/images/temple.jpg) | **Temple** (`scenes/Temple.sdl`) — 8,038 objects: 32 Doric columns, each a cylinder with 20 flutes carved out of it by CSG, an entablature with triglyphs and dentils, a reflecting pool with rippled water, 16 glass lanterns, four amphora meshes and a gold [sphereflake](https://en.wikipedia.org/wiki/Sphereflake) of 7,381 spheres. Evening sun with soft shadows, a sky gradient and the sea. |
+| ![Gallery](docs/images/gallery.jpg) | **Gallery** (`scenes/Gallery.sdl`) — 8,121 objects: a copper Menger sponge built from 8,000 boxes, a mirror wall, CSG sculptures in ruby and sapphire glass, a chrome torus-knot mesh and a spiral of glass and chrome spheres. |
+| ![Dragon](docs/images/dragon.jpg) | **Dragon** (`scenes/Dragon.sdl`) — the [Stanford dragon](http://graphics.stanford.edu/data/3Dscanrep/) three times, in green glass, gold and silver: 2.6 million triangles that share one copy of the mesh in memory. The model is not part of this repository; `python3 tools/fetch_dragon.py` downloads it. |
+
+Render times on 4 cores of a cloud VM, 1920×1080 with 64 samples per pixel and
+2 shadow rays per light: RENDER_TIMES.
+
+The 27 scenes of the original thesis are in `scenes/classic`. They still parse
+and render; the renders differ from 2017 where 2017 was wrong (see
+[what changed](#what-changed-since-2017)).
+
+![The original scenes, rendered in 2017 and now](docs/images/classic.jpg)
+
+## Building
+
+You need CMake 3.16 or newer and a C++17 compiler (Visual Studio 2019+, GCC 9+
+or Clang 10+). There are no other dependencies: image loading and writing use
+the bundled [stb](https://github.com/nothings/stb) headers.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release
+ctest --test-dir build -C Release        # unit tests + every bundled scene
+```
+
+The live preview window (`--preview`) is built in when CMake finds OpenGL and
+[freeglut](https://freeglut.sourceforge.net/) (`apt install freeglut3-dev`,
+`vcpkg install freeglut`, ...); without them the renderer is built without it.
+
+| CMake option | Default | |
+|---|---|---|
+| `RT_PREVIEW` | `ON` | build the live preview window if OpenGL and freeglut are found |
+| `RT_BUILD_TESTS` | `ON` | build `rt_tests` and register the scene tests with CTest |
+| `RT_SANITIZE` | `OFF` | build with AddressSanitizer and UndefinedBehaviorSanitizer (GCC/Clang) |
+
+## Rendering
+
+```
+raytracer <scene.sdl> [options]
+  -o, --output FILE      image to write (.png .ppm .bmp .tga .jpg); default <scene>.png
+  -s, --size WxH         image size in pixels (default 800x800)
+  -n, --samples N        samples per pixel: anti-aliasing, soft shadows, depth of field (default 1)
+  -d, --depth N          maximum reflection/refraction depth (default 4)
+  -t, --threads N        worker threads (default: all cores)
+      --light-samples N  shadow rays per area light per sample (default 1)
+      --no-shadows       disable shadow rays
+      --gamma G          display gamma for the output file (default 1.0, as in 2017)
+      --no-clamp         do not clamp every bounce to [0,1]
+      --seed N           random seed (default 1)
+      --preview          show a window while rendering
+  -q, --quiet            no progress output
+```
+
+For example:
+
+```sh
+cd RayTracer
+../build/raytracer scenes/classic/Dice.sdl --preview
+../build/raytracer scenes/Temple.sdl -s 1920x1080 -n 64 --light-samples 2 -d 6 -o temple.png
+python3 tools/fetch_dragon.py && ../build/raytracer scenes/Dragon.sdl -s 1280x720 -n 16 -d 10
+```
+
+With the default settings (1 sample per pixel, depth 4, gamma 1.0) the classic
+scenes look like they did in 2017. Rendering is deterministic: the same
+scene, settings and seed always give the same image, whatever the number of threads.
+
+## The scene language
+
+A scene is a list of blocks inside `OBJECTS[ ... ]`. Keywords are not case
+sensitive; `//`, `#` and `/* */` start comments. A section can be written
+the 2017 way, one value per line, or compactly:
+
+```
+POSITION(
+    x=0;
+    y=1;
+    z=0;
+)
+POSITION(0 1 0)
+```
+
+A complete scene:
+
+```
+OBJECTS[
+    CAMERA{ POSITION(0 2 -6) LOOKAT(0 1 0) UP(0 1 0) fov=50; }
+    LIGHT{ POSITION(-4 8 -6) COLOR(1 1 1) radius=0.5; }
+    SCENE{ AMBIENT(0.4 0.4 0.4) BACKGROUND(0.2 0.3 0.6) HORIZON(0.9 0.8 0.7) }
+
+    MATERIAL red( WALL; diffuse=0.8 0.1 0.1; )
+
+    PLANE{ MATERIAL(CHECKER; diffuse=0.8;) }
+    SPHERE{ POSITION(-1.2 1 0) MATERIAL(GLASS) }
+    BOOL< SUBSTRACT:
+        BAR{}
+        SPHERE{ DIMENSIONS(1.3 1.3 1.3) }
+        POSITION(1.5 1 1) ROTATION(0 30 0) MATERIAL(red)
+    >
+]
+```
+
+### Camera, lights and settings
+
+| Block | Contents |
+|---|---|
+| `CAMERA{ }` | `POSITION`, `LOOKAT`, `UP`; `fov=` vertical field of view in degrees (90); `aperture=` lens radius for depth of field (0 = sharp); `focus=` focus distance (default: the distance to `LOOKAT`) |
+| `LIGHT{ }` | `POSITION`, `COLOR(r g b)`; `radius=` makes it a spherical light with soft shadows; `intensity=` multiplies the colour. Any number of lights. |
+| `SCENE{ }` | `AMBIENT(r g b)` ambient light (0.8); `BACKGROUND(r g b)` colour of rays that hit nothing; `HORIZON(r g b)` turns the background into a sky that fades from this colour at the horizon to `BACKGROUND` overhead; `ior=` refractive index of the air (1.000293) |
+
+### Objects
+
+| Object | Shape before its transform |
+|---|---|
+| `SPHERE{ }` | sphere of radius 1 around the origin |
+| `BAR{ }` (or `BOX`, `CUBE`) | box from −1 to 1 on every axis |
+| `CYLINDER{ }` | radius 1 around the z axis, from z = 0 to z = 1, closed |
+| `CONE{ }` | apex at the origin, opening along +z to radius 1 at z = 1, closed |
+| `PLANE{ }` | the plane y = 0; everything below it is inside (so it works in `BOOL`) |
+| `MESH{ file=model.obj; }` | a triangle mesh from an OBJ or PLY file (`smooth=1` interpolates normals); found next to the scene or in `meshes/` |
+
+Every object takes `DIMENSIONS(a b c)` (a scale along x, y and z),
+`ROTATION(a b c)` (degrees around x, then y, then z) and `POSITION(x y z)`,
+applied in that order, and a `MATERIAL(...)`.
+
+### Constructive solid geometry
+
+```
+BOOL< SUBSTRACT:  first  second  third ...  [POSITION(...) ROTATION(...) DIMENSIONS(...) MATERIAL(...)] >
+```
+
+`ADD` (or `UNION`), `SUBSTRACT` (`SUBTRACT`, `DIFFERENCE`) and `MULTIPLY`
+(`INTERSECT`, `INTERSECTION`) take two or more children: `SUBSTRACT` removes all
+others from the first. Children can be any solid, including other `BOOL`s. The
+transform of the `BOOL` applies to all of its children, and a `MATERIAL` on the
+`BOOL` replaces the materials of its children.
+
+### Materials
+
+`MATERIAL( ... )` starts from a preset or a named material and changes keys:
+
+| Key | |
+|---|---|
+| `WALL`, `MIRROR`, `GLASS`, `CHECKER` | the presets of the thesis (`GLASS` now uses Fresnel reflection) |
+| `ambient=`, `diffuse=`, `specular=`, `emissive=` | colours, `r g b` or one value; the 2017 keys `diffuseR=` etc. also work |
+| `shininess=` (`specularExponent=`) | size of the highlight (20) |
+| `reflectivity=`, `reflectTint=` | mirror reflection and its colour (gold, copper, ...) |
+| `transparency=`, `ior=`, `tint=`, `fresnel=` | refraction, the refractive index, the colour of the glass, angle-dependent reflection |
+| `texture=file.png`, `mapping=`, `textureScale=`, `textureType=emissive` | an image instead of the diffuse (or emissive) colour; mapping `planar` (2017), `box`, `spherical` or `cylindrical` |
+| `checker=1`, `checkerScale=`, `checkerFactor=` | 3D checkerboard: cells per unit (4), brightness of the dark cells (0.4) |
+| `bump=`, `bumpScale=` | procedural ripples on the surface (water, hammered metal) |
+
+`MATERIAL name( ... )` at the top level defines a material; `MATERIAL(name)` uses
+it and `MATERIAL(name; shininess=50;)` uses a changed copy.
+
+## Tools
+
+All in `RayTracer/tools`, Python 3 with only the standard library.
+
+* `generate_showcase.py` writes `Temple.sdl`, `Gallery.sdl` and the meshes they use. Change the script to change the scenes; `--flake` and `--menger` set their size.
+* `fetch_dragon.py` downloads the Stanford dragon (`--res 2..4` for the lighter versions Stanford provides; `--mirror npm` if Stanford's site is unreachable).
+* `migrate_2017_scene.py` converts scenes written for the 2017 program (it was used on `scenes/classic`).
+
+## What changed since 2017
+
+The 2026 rework kept the scene language, the materials and the look of the
+thesis, and rewrote the rest. These were the problems in the original:
+
+* **Refraction bent light the wrong way.** The sign of one term in Snell's law was flipped, so even glass with the same index as the air bent rays. A unit test now checks the angle and that index-matched glass is invisible.
+* **Wrong normals.** The normal where a ray leaves a sphere was computed from the wrong point, and normals were transformed with the object matrix instead of its inverse transpose, so stretched spheres (ellipsoids) were lit as if they were round.
+* **Rotation before scale.** Objects were rotated and then scaled, which shears a rotated box into a parallelogram. Objects now scale first; `migrate_2017_scene.py` reordered the dimensions of the classic scenes, so they still mean what they meant.
+* **Constructive solid geometry** gave wrong results in some cases (the `MULTIPLY` in `BoolObjCubeTest`) and allocated memory on every hit. It is now done with intervals along the ray (Roth, 1982), which is exact for any nesting.
+* **Memory leaks and undefined behaviour**: rays allocated with `new` and never freed, `new[]` released with `delete`. The code now uses value types and no manual memory management, and CI runs the tests and every scene under AddressSanitizer, LeakSanitizer and UndefinedBehaviorSanitizer.
+* **Cones had no base**, and the `CHECKERS` preset was commented out.
+* **Speed.** A BVH replaced testing every ray against every object: the classic scenes render 2 to 9 times faster and use 9 to 20 times less memory (`SphereScene`, 400×400: 1.11 s and 83 MB before, 0.13 s and 9 MB now).
+* **Portability.** The Windows-only Eclipse project (`windows.h`, GLUT) became a CMake project with `std::thread` that builds on Windows, Linux and macOS.
+
+New since 2017: anti-aliasing, soft shadows, depth of field, Fresnel and total
+internal reflection, coloured transparent shadows, meshes, PNG/JPG textures and
+mappings, ripples, sky gradients, metal tints, named materials, a parser that
+reports errors with line and column, and the scripts and scenes above.
+
+### Layout
+
+```
+CMakeLists.txt             build for the library, the program and the tests
+RayTracer/src/math         vectors, matrices, transforms, random numbers
+RayTracer/src/geometry     rays, bounding boxes, primitives, CSG, meshes, BVH
+RayTracer/src/scene        camera, lights, materials, textures, the scene
+RayTracer/src/render       the renderer and images
+RayTracer/src/sdl          the scene language parser
+RayTracer/src/app          command line program and preview window
+RayTracer/tests            unit tests
+RayTracer/scenes           showcase scenes, classic/ (2017), textures/, meshes/
+RayTracer/tools            scene generator, dragon download, 2017 scene migration
+RayTracer/third_party/stb  stb_image and stb_image_write
+```
+
+## Credits
+
+* Ray tracer: Janssens Arthur, bachelor thesis, 2016–2017.
+* [stb_image and stb_image_write](https://github.com/nothings/stb) by Sean Barrett and contributors, public domain (or MIT).
+* The Stanford dragon is from the [Stanford 3D Scanning Repository](http://graphics.stanford.edu/data/3Dscanrep/), Stanford Computer Graphics Laboratory. It is not included here and has its own terms of use.

@@ -1,0 +1,15 @@
+# Build trees
+build/
+build-*/
+out/
+.vs/
+CMakeUserPresets.json
+
+# Rendered images (scenes write <scene>.png next to where you run them)
+*.ppm
+/RayTracer/*.png
+
+# Large models downloaded by RayTracer/tools/fetch_dragon.py
+RayTracer/scenes/meshes/dragon*.ply
+
+__pycache__/

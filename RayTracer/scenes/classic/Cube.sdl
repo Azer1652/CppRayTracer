@@ -1,0 +1,61 @@
+OBJECTS[
+	CAMERA{
+		POSITION(
+			x=5;
+			y=2;
+			z=-5;
+		)
+		
+		LOOKAT(
+			x=0;
+			y=0;
+			z=0;
+		)
+		
+		UP(
+			x=0;
+			y=1;
+			z=0;
+		)
+	}
+	
+	LIGHT{
+		POSITION(
+			x=5;
+			y=5;
+			z=-5;
+		)
+		COLOR(
+			r=.9;
+			g=.9;
+			b=.9;
+		)
+	}
+
+	BAR{
+		POSITION(
+			x=0;
+			y=0;
+			z=0;
+		)
+		DIMENSIONS(
+			a=1;
+			b=1;
+			c=1;
+		)
+		ROTATION(
+			a=90;
+			b=90;
+			c=0;
+		)
+		MATERIAL(
+			// WALL;  (disabled in the original scene)
+			// ambientR=0.5;  (disabled in the original scene)
+			// ambientG=0.5;  (disabled in the original scene)
+			// ambientB=0.5;  (disabled in the original scene)
+			diffuseR=.2;
+			diffuseG=.2;
+			diffuseB=.2;
+		)
+	}
+]
