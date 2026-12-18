@@ -72,6 +72,8 @@ raytracer <scene.sdl> [options]
       --no-shadows       disable shadow rays
       --gamma G          display gamma for the output file (default 1.0, as in 2017)
       --no-clamp         do not clamp every bounce to [0,1]
+      --min-weight W     skip reflections/refractions that change the pixel by less than W
+                         (default 0.002; 0 traces every bounce up to --depth)
       --seed N           random seed (default 1)
       --preview          show a window while rendering
   -q, --quiet            no progress output

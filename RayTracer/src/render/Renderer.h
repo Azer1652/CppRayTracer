@@ -18,6 +18,9 @@ struct RenderSettings {
     int height = 800;
     int samplesPerPixel = 1;  // anti-aliasing; also drives soft shadows and depth of field
     int maxDepth = 4;         // reflection / refraction bounces (the thesis' recursion depth)
+    // Adaptive depth (Hall & Greenberg, 1983): a reflected or refracted ray is
+    // not traced when it can change the pixel by less than this. 0 = always trace.
+    double minWeight = 0.002;
     bool shadows = true;
     int lightSamples = 1;     // shadow rays per area light per sample
     int threads = 0;          // 0 = one per hardware thread
@@ -53,11 +56,11 @@ public:
         Rng rng;
         uint64_t rays = 0;
     };
-    Color trace(const Ray& ray, int depth, Context& ctx) const;
+    Color trace(const Ray& ray, int depth, double weight, Context& ctx) const;
     Color renderPixel(int x, int y, Context& ctx) const;
 
 private:
-    Color shade(const Ray& ray, const SurfaceHit& hit, int depth, Context& ctx) const;
+    Color shade(const Ray& ray, const SurfaceHit& hit, int depth, double weight, Context& ctx) const;
     Color transmittance(const Vec3& origin, const Vec3& dir, double maxDist, Context& ctx) const;
 
     const Scene& scene_;

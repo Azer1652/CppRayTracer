@@ -134,7 +134,7 @@ Color Renderer::renderPixel(int x, int y, Context& ctx) const {
     if (spp == 1) {
         // One ray through the pixel centre: noise-free, like the original.
         const Ray ray = camera_.generate(x + 0.5, y + 0.5, ctx.rng.uniform(), ctx.rng.uniform());
-        return trace(ray, settings_.maxDepth, ctx);
+        return trace(ray, settings_.maxDepth, 1.0, ctx);
     }
     // Stratified (jittered grid) supersampling.
     const int grid = std::max(1, static_cast<int>(std::sqrt(static_cast<double>(spp))));
@@ -149,16 +149,16 @@ Color Renderer::renderPixel(int x, int y, Context& ctx) const {
             jy = ctx.rng.uniform();
         }
         const Ray ray = camera_.generate(x + jx, y + jy, ctx.rng.uniform(), ctx.rng.uniform());
-        sum += trace(ray, settings_.maxDepth, ctx);
+        sum += trace(ray, settings_.maxDepth, 1.0, ctx);
     }
     return sum / spp;
 }
 
-Color Renderer::trace(const Ray& ray, int depth, Context& ctx) const {
+Color Renderer::trace(const Ray& ray, int depth, double weight, Context& ctx) const {
     ++ctx.rays;
     SurfaceHit hit;
     if (!scene_.intersect(ray, kTmin, kInf, hit)) return scene_.backgroundColor(ray.dir);
-    return shade(ray, hit, depth, ctx);
+    return shade(ray, hit, depth, weight, ctx);
 }
 
 Color Renderer::transmittance(const Vec3& origin, const Vec3& dir, double maxDist, Context& ctx) const {
@@ -179,7 +179,7 @@ Color Renderer::transmittance(const Vec3& origin, const Vec3& dir, double maxDis
     return t;
 }
 
-Color Renderer::shade(const Ray& ray, const SurfaceHit& hit, int depth, Context& ctx) const {
+Color Renderer::shade(const Ray& ray, const SurfaceHit& hit, int depth, double weight, Context& ctx) const {
     const Material& m = hit.material ? *hit.material : kDefaultMaterial;
     const Vec3 p = ray.at(hit.t);
     const bool entering = dot(ray.dir, hit.normal) < 0;
@@ -262,15 +262,18 @@ Color Renderer::shade(const Ray& ray, const SurfaceHit& hit, int depth, Context&
                 }
             }
         }
-        if (kr > 1e-3) {
+        // How much each branch can still change the pixel.
+        const double wr = weight * kr * maxComponent(m.reflectTint);
+        const double wt = weight * kt * maxComponent(m.tint);
+        if (kr > 1e-3 && wr >= settings_.minWeight) {
             Vec3 dir = reflect(ray.dir, n);
             if (dot(dir, ng) <= 0) dir = reflect(ray.dir, ng);
-            color += kr * m.reflectTint * trace(Ray(p + ng * eps, dir), depth - 1, ctx);
+            color += kr * m.reflectTint * trace(Ray(p + ng * eps, dir), depth - 1, wr, ctx);
         }
-        if (kt > 1e-3) {
+        if (kt > 1e-3 && wt >= settings_.minWeight) {
             Vec3 dir = refracted;
             if (dot(dir, ng) >= 0) dir = ray.dir;  // ripple pushed it out of the surface
-            color += kt * m.tint * trace(Ray(p - ng * eps, dir), depth - 1, ctx);
+            color += kt * m.tint * trace(Ray(p - ng * eps, dir), depth - 1, wt, ctx);
         }
     }
     return settings_.clampEachBounce ? vmin(color, Color{1, 1, 1}) : color;

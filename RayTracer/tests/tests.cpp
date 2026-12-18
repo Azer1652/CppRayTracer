@@ -416,8 +416,8 @@ TEST(snell_refraction_angle) {
     const double shift = 10 * std::tan(std::asin(std::sin(kPi / 4) / 1.5));
     const Vec3 dir = normalize(Vec3(1, -1, 0));
     // Starting at (x0, 1, 0) the ray enters the glass at x0 + 1.
-    const Color left = r.trace(Ray(Vec3(-1 - shift - 0.1, 1, 0), dir), 4, ctx);
-    const Color right = r.trace(Ray(Vec3(-1 - shift + 0.1, 1, 0), dir), 4, ctx);
+    const Color left = r.trace(Ray(Vec3(-1 - shift - 0.1, 1, 0), dir), 4, 1.0, ctx);
+    const Color right = r.trace(Ray(Vec3(-1 - shift + 0.1, 1, 0), dir), 4, 1.0, ctx);
     CHECK(left.x > 0.5 && left.y < 0.1);
     CHECK(right.y > 0.5 && right.x < 0.1);
 }
