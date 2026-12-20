@@ -17,6 +17,11 @@ public:
     void spans(const Ray& ray, std::vector<Span>& out) const override;
     size_t primitiveCount() const override { return a_->primitiveCount() + b_->primitiveCount(); }
 
+    Op op() const { return op_; }
+    const Shape& a() const { return *a_; }
+    const Shape& b() const { return *b_; }
+    const Material* material() const { return material_.get(); }  // nullptr: no override
+
     // Combines two sorted, disjoint span lists. Public so it can be unit tested.
     static void combine(Op op, const std::vector<Span>& a, const std::vector<Span>& b, const Material* overrideMat,
                         std::vector<Span>& out);

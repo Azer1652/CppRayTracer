@@ -38,6 +38,7 @@ add_library(rtcore STATIC
   ${RT_DIR}/src/sdl/Parser.cpp
   ${RT_DIR}/src/render/Image.cpp
   ${RT_DIR}/src/render/Renderer.cpp
+  ${RT_DIR}/src/render/GpuScene.cpp
   ${RT_DIR}/src/stb_impl.cpp
 )
 target_include_directories(rtcore PUBLIC ${RT_DIR}/src)

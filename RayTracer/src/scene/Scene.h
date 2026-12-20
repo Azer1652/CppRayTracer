@@ -31,6 +31,11 @@ public:
     size_t objectCount() const { return objects_.size(); }
     size_t primitiveCount() const;
 
+    // After build(): the objects with finite bounds (indexed by the BVH) and the others.
+    const std::vector<const Shape*>& boundedObjects() const { return bounded_; }
+    const std::vector<const Shape*>& unboundedObjects() const { return unbounded_; }
+    const Bvh& bvh() const { return bvh_; }
+
 private:
     std::vector<std::unique_ptr<Shape>> objects_;
     std::vector<const Shape*> bounded_;

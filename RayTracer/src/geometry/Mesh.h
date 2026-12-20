@@ -51,6 +51,10 @@ public:
     bool intersect(const Ray& ray, double tmin, double tmax, SurfaceHit& hit) const override;
     size_t primitiveCount() const override { return data_->triangles.size(); }
 
+    const MeshData& data() const { return *data_; }
+    const Transform& transform() const { return xf_; }
+    const Material* material() const { return material_.get(); }
+
 private:
     std::shared_ptr<const MeshData> data_;
     Transform xf_;

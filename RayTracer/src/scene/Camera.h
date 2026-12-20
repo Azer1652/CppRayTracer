@@ -22,6 +22,16 @@ public:
     // (lensU, lensV) in [0,1)^2 pick a point on the lens.
     Ray generate(double px, double py, double lensU, double lensV) const;
 
+    // The basis and lens set up by prepare(): the image plane spans
+    // [-halfWidth, halfWidth] x [-halfHeight, halfHeight] along right() and
+    // upward() at distance 1 in front of the camera, which looks along -back().
+    const Vec3& right() const { return u_; }
+    const Vec3& upward() const { return v_; }
+    const Vec3& back() const { return n_; }
+    double halfWidth() const { return halfW_; }
+    double halfHeight() const { return halfH_; }
+    double focus() const { return focus_; }
+
 private:
     Vec3 u_, v_, n_;
     double halfW_ = 1, halfH_ = 1, focus_ = 1;

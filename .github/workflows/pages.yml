@@ -1,8 +1,10 @@
 name: Web version
 
 # Builds the renderer for WebAssembly, checks that it draws exactly the same
-# images as the native program, and publishes web/ with the scenes on GitHub
-# Pages (Settings > Pages > Source: GitHub Actions).
+# images as the native program, checks the WebGPU renderer against the native
+# program too (in headless Chromium, on SwiftShader: a GPU emulated on the
+# CPU), and publishes web/ with the scenes on GitHub Pages (Settings > Pages >
+# Source: GitHub Actions).
 
 on:
   push:
@@ -36,6 +38,12 @@ jobs:
         run: node web/test/compare.mjs build-web build/raytracer
       - name: Assemble the site
         run: python3 web/build_site.py build-web site
+      - name: Install Playwright and Chromium
+        run: |
+          npm install --no-save --no-package-lock playwright@1.63.0
+          npx playwright install --with-deps chromium
+      - name: Compare WebGPU and native images
+        run: node web/test/gpu.mjs site build/raytracer
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site

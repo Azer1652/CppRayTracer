@@ -9,8 +9,8 @@ Whitted-style recursive ray tracing and writes PNG, JPG, BMP, TGA or PPM images,
 optionally showing the image in a window while it renders.
 
 **[Try it in your browser](https://azer1652.github.io/CppRayTracer/)**: the same
-renderer compiled to WebAssembly, with every scene below and an editor (see
-[the web version](#the-web-version)).
+renderer on your GPU with WebGPU, or compiled to WebAssembly on every CPU core,
+with every scene below and an editor (see [the web version](#the-web-version)).
 
 * Spheres, boxes, cylinders, cones and planes, freely scaled, rotated and moved
 * Constructive solid geometry: union, difference and intersection of any of them, nested as deep as you like
@@ -19,7 +19,7 @@ renderer compiled to WebAssembly, with every scene below and an editor (see
 * Textures (PNG, JPG, BMP, TGA) with planar, box, spherical and cylindrical mapping, a 3D checkerboard and procedural ripples
 * Anti-aliasing, soft shadows from spherical lights and depth of field
 * A BVH (bounding volume hierarchy) over the scene and inside every mesh
-* Runs on Windows, Linux, macOS and in the browser; tested with unit tests, scene tests and sanitizers in CI
+* Runs on Windows, Linux, macOS and in the browser, on the CPU (WebAssembly) or the GPU (a WebGPU compute shader); tested with unit tests, scene tests and sanitizers in CI
 
 ## The big scenes
 
@@ -116,6 +116,39 @@ byte for byte, as the desktop program's. CI checks that on every push
 (`web/test/compare.mjs`), and `.github/workflows/pages.yml` publishes the site.
 In Chromium it renders about 1.5 times slower than the native build.
 
+### On the GPU
+
+In browsers with WebGPU the page renders on the GPU instead (the *Renderer*
+setting; `?engine=cpu` in the address chooses the CPU). The C++ code still
+reads the scene: `GpuScene` (`RayTracer/src/render/GpuScene.cpp`) flattens it
+into six arrays the GPU can read: the BVH, the objects with their inverse
+transforms, the triangles and vertices of the meshes (one BVH per mesh, shared
+by its instances), the materials, and the lights, textures and CSG programs.
+`web/trace.wgsl` is the renderer ported to a WGSL compute shader: the same
+intersection code, the same shading, the same CSG with intervals along the ray.
+WGSL has no recursion, so reflected and refracted rays wait on a small stack,
+and every bounce is still clamped as in 2017. Each pass adds one sample per
+pixel to the image, so it sharpens while you watch; a pass is split into bands
+of rows that take a few tens of milliseconds each, which keeps the page
+responsive and the GPU's watchdog quiet.
+
+CSG trees become small stack programs. Chains of the same operation (a cube
+minus three cylinders, a union of forty spheres) are flattened, so a tree needs
+as many interval lists at once as it has *alternations* of operations, not
+levels; the GPU holds four, which is more than any scene here needs. A scene
+that needs more, or that does not fit in the GPU's memory, is rendered on the
+CPU, with a note saying why.
+
+The GPU computes in 32-bit floats and draws its own random numbers, so its
+images are not byte for byte the desktop program's: a few pixels on the edges of
+shapes differ, and soft shadows and anti-aliasing have different noise. CI
+checks both (`web/test/gpu.mjs`, in headless Chromium on SwiftShader, a GPU
+emulated on the CPU): scenes lit by point lights must match the native images
+except on a few edge pixels, and noisy scenes may differ from the native image
+by no more than a second native image with another random seed does. A unit
+test also traces 20,000 rays through the flattened arrays and checks every hit
+against the C++ scene.
+
 To build and serve it yourself (Ubuntu 24.04: `apt install emscripten`, or the
 [emsdk](https://emscripten.org/docs/getting_started/downloads.html)):
 
@@ -125,6 +158,10 @@ cmake --build build-web
 python3 web/build_site.py build-web site
 python3 -m http.server -d site 8000        # then open http://localhost:8000
 ```
+
+To run the GPU test: `npm install playwright && npx playwright install chromium`,
+then `node web/test/gpu.mjs site build/raytracer` (with the native program built
+in `build/`).
 
 ## The scene language
 
@@ -250,7 +287,7 @@ CMakeLists.txt             build for the library, the program and the tests
 RayTracer/src/math         vectors, matrices, transforms, random numbers
 RayTracer/src/geometry     rays, bounding boxes, primitives, CSG, meshes, BVH
 RayTracer/src/scene        camera, lights, materials, textures, the scene
-RayTracer/src/render       the renderer and images
+RayTracer/src/render       the renderer, images, and the scene flattened for the GPU
 RayTracer/src/sdl          the scene language parser
 RayTracer/src/app          command line program and preview window
 RayTracer/src/web          the WebAssembly interface for the web version
@@ -258,7 +295,8 @@ RayTracer/tests            unit tests
 RayTracer/scenes           showcase scenes, classic/ (2017), textures/, meshes/
 RayTracer/tools            scene generator, dragon download, 2017 scene migration
 RayTracer/third_party/stb  stb_image and stb_image_write
-web/                       the web version: page, Web Worker, site builder, test
+web/                       the web version: page, Web Worker, WebGPU renderer
+                           (gpu.js, trace.wgsl), site builder, tests
 ```
 
 ## Credits

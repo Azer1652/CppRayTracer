@@ -15,8 +15,25 @@ const ready = createRayTracer().then((module) => {
       ['number', 'number', 'number', 'number', 'number', 'number', 'number', 'number', 'number']),
     tile: rt.cwrap('rt_render_tile', 'number', ['number', 'number', 'number', 'number', 'number']),
     rays: rt.cwrap('rt_rays', 'number', []),
+    gpuExport: rt.cwrap('rt_gpu_export', 'number', []),
+    gpuData: rt.cwrap('rt_gpu_data', 'number', ['number']),
+    gpuSize: rt.cwrap('rt_gpu_size', 'number', ['number']),
+    gpuFree: rt.cwrap('rt_gpu_free', null, []),
   };
 });
+
+// The loaded scene flattened into the WebGPU renderer's buffers (see GpuScene.h).
+function exportForGpu() {
+  if (api.gpuExport() !== 1) return { error: JSON.parse(api.message()).error };
+  const header = JSON.parse(api.message());
+  const buffers = [];
+  for (let i = 0; i < 6; ++i) {
+    const ptr = api.gpuData(i);
+    buffers.push(rt.HEAPU8.slice(ptr, ptr + api.gpuSize(i)).buffer);
+  }
+  api.gpuFree();
+  return { header, buffers };
+}
 
 function writeFile(path, data) {
   const dir = path.slice(0, path.lastIndexOf('/'));
@@ -45,7 +62,18 @@ function handle(m) {
       for (const file of m.files) writeFile(file.path, file.data);
       writeFile(m.path, m.text);
       const ok = api.load(m.path) === 1;
-      postMessage({ type: 'loaded', job: m.job, ok, info: JSON.parse(api.message()) });
+      const info = JSON.parse(api.message());
+      if (!ok || !m.gpu) {
+        postMessage({ type: 'loaded', job: m.job, ok, info });
+        break;
+      }
+      const gpu = exportForGpu();
+      postMessage({ type: 'loaded', job: m.job, ok, info, gpu }, gpu.buffers || []);
+      break;
+    }
+    case 'export': {  // the scene loaded earlier, for the GPU
+      const gpu = exportForGpu();
+      postMessage({ type: 'loaded', job: m.job, ok: true, info: null, gpu }, gpu.buffers || []);
       break;
     }
     case 'configure': {

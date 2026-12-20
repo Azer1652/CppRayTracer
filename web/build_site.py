@@ -20,33 +20,33 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 WEB = ROOT / "web"
 SCENES = ROOT / "RayTracer" / "scenes"
-PAGE_FILES = ["index.html", "style.css", "app.js", "worker.js"]
+PAGE_FILES = ["index.html", "style.css", "app.js", "worker.js", "gpu.js", "trace.wgsl"]
 SKIP = re.compile(r"^dragon.*\.ply$", re.IGNORECASE)
 
 # The showcase scenes, in menu order. Settings are a quick first render in a
-# browser; the visitor can raise them.
+# browser (samples on the CPU, gpuSamples on the GPU); the visitor can raise them.
 SHOWCASE = {
     "Temple.sdl": {
         "description": "8,038 objects: fluted columns carved by CSG, glass lanterns, rippled water, "
                        "amphora meshes and a gold sphereflake of 7,381 spheres.",
-        "settings": {"width": 960, "height": 540, "samples": 4, "depth": 6, "lightSamples": 1},
+        "settings": {"width": 960, "height": 540, "samples": 4, "gpuSamples": 36, "depth": 6, "lightSamples": 1},
     },
     "Gallery.sdl": {
         "description": "8,121 objects: a copper Menger sponge of 8,000 boxes, a mirror wall, "
                        "CSG sculptures in coloured glass and a chrome torus-knot mesh.",
-        "settings": {"width": 960, "height": 540, "samples": 4, "depth": 8, "lightSamples": 1},
+        "settings": {"width": 960, "height": 540, "samples": 4, "gpuSamples": 36, "depth": 8, "lightSamples": 1},
     },
     "Example.sdl": {
         "description": "The small example from the README: a good place to start editing.",
-        "settings": {"width": 640, "height": 400, "samples": 16, "depth": 4, "lightSamples": 1},
+        "settings": {"width": 640, "height": 400, "samples": 16, "gpuSamples": 64, "depth": 4, "lightSamples": 1},
     },
     "Dragon.sdl": {
         "description": "The Stanford dragon three times (2.6 million triangles). The model is not hosted here: "
                        "run RayTracer/tools/fetch_dragon.py and drop dragon.ply onto this page.",
-        "settings": {"width": 640, "height": 360, "samples": 4, "depth": 10, "lightSamples": 1},
+        "settings": {"width": 640, "height": 360, "samples": 4, "gpuSamples": 16, "depth": 10, "lightSamples": 1},
     },
 }
-CLASSIC_SETTINGS = {"width": 512, "height": 512, "samples": 4, "depth": 4, "lightSamples": 1}
+CLASSIC_SETTINGS = {"width": 512, "height": 512, "samples": 4, "gpuSamples": 16, "depth": 4, "lightSamples": 1}
 
 
 def title_of(path: Path) -> str:

@@ -13,6 +13,7 @@
 #include "geometry/Mesh.h"
 #include "geometry/Primitive.h"
 #include "math/Random.h"
+#include "render/GpuScene.h"
 #include "render/Renderer.h"
 #include "scene/Scene.h"
 #include "sdl/Parser.h"
@@ -499,6 +500,294 @@ TEST(image_round_trip) {
     }
     std::remove("test_roundtrip.png");
     CHECK(!img.save("test.xyz", 1.0, err));
+}
+
+// ------------------------------------------------------------- GPU export
+// A small reference tracer that sees the scene only through the buffers
+// GpuScene exports (the same data the WebGPU shader gets), checked against
+// the CPU renderer's Scene::intersect.
+namespace gpuref {
+
+struct Bound {
+    double t;
+    uint32_t leaf;
+    Vec3 localNormal;
+};
+using List = std::vector<std::pair<Bound, Bound>>;
+
+struct Hit {
+    double t = kInf;
+    uint32_t object = GpuScene::kNone;
+    Vec3 localNormal;  // primitives; for triangles the world normal is computed directly
+    Vec3 worldNormal;
+    bool triangle = false;
+};
+
+Vec3 toLocal(const GpuScene::Object& o, const Vec3& p, double w) {
+    const float* r = o.rows;
+    return {r[0] * p.x + r[1] * p.y + r[2] * p.z + r[3] * w, r[4] * p.x + r[5] * p.y + r[6] * p.z + r[7] * w,
+            r[8] * p.x + r[9] * p.y + r[10] * p.z + r[11] * w};
+}
+
+Vec3 normalToWorld(const GpuScene::Object& o, const Vec3& n) {
+    const float* r = o.rows;
+    return normalize(Vec3{r[0], r[1], r[2]} * n.x + Vec3{r[4], r[5], r[6]} * n.y + Vec3{r[8], r[9], r[10]} * n.z);
+}
+
+bool leafSpan(const GpuScene::Object& o, const Ray& ray, Bound& in, Bound& out, uint32_t index) {
+    Primitive p(static_cast<Primitive::Kind>(o.kind), Transform{}, nullptr);
+    double t0, t1;
+    Vec3 n0, n1;
+    if (!p.localSpan(toLocal(o, ray.origin, 1), toLocal(o, ray.dir, 0), t0, n0, t1, n1)) return false;
+    in = {t0, index, n0};
+    out = {t1, index, n1};
+    return true;
+}
+
+List combine(uint32_t op, const List& a, const List& b) {
+    struct Event {
+        Bound bound;
+        bool enter, fromB;
+    };
+    std::vector<Event> events;
+    for (const auto& s : a) events.push_back({s.first, true, false}), events.push_back({s.second, false, false});
+    for (const auto& s : b) events.push_back({s.first, true, true}), events.push_back({s.second, false, true});
+    std::stable_sort(events.begin(), events.end(), [](const Event& x, const Event& y) {
+        if (x.bound.t != y.bound.t) return x.bound.t < y.bound.t;
+        return x.enter && !y.enter;
+    });
+    List out;
+    bool inA = false, inB = false, state = false;
+    Bound current{};
+    for (const Event& e : events) {
+        (e.fromB ? inB : inA) = e.enter;
+        const bool now = op == GpuScene::Union ? (inA || inB) : op == GpuScene::Difference ? (inA && !inB) : (inA && inB);
+        if (now == state) continue;
+        if (now) {
+            current = e.bound;
+        } else if (e.bound.t - current.t > 1e-9) {
+            if (!out.empty() && current.t - out.back().second.t <= 1e-9) out.back().second = e.bound;
+            else out.push_back({current, e.bound});
+        }
+        state = now;
+    }
+    return out;
+}
+
+List csgSpans(const GpuScene& g, const GpuScene::Object& o, const Ray& ray, size_t& maxStack) {
+    std::vector<List> stack;
+    for (uint32_t i = o.a; i < o.a + o.b; ++i) {
+        const uint32_t word = g.misc[g.csgOffset + i];
+        const uint32_t op = word >> 29, leaf = word & ((1u << 29) - 1);
+        auto leafList = [&] {
+            List l;
+            Bound in{}, out{};
+            if (leafSpan(g.objects[leaf], ray, in, out, leaf)) l.push_back({in, out});
+            return l;
+        };
+        if (op == GpuScene::Push) {
+            stack.push_back(leafList());
+        } else if (op >= 5) {
+            stack.back() = combine(op - 4, stack.back(), leafList());
+        } else {
+            List b = std::move(stack.back());
+            stack.pop_back();
+            stack.back() = combine(op, stack.back(), b);
+        }
+        maxStack = std::max(maxStack, stack.size());
+    }
+    return stack.size() == 1 ? stack.back() : List{};
+}
+
+void testObject(const GpuScene& g, uint32_t index, const Ray& ray, double tmin, Hit& best, size_t& maxStack) {
+    const GpuScene::Object& o = g.objects[index];
+    auto take = [&](const Bound& b) {
+        if (!(b.t > tmin && b.t < best.t)) return false;
+        best = Hit{};
+        best.t = b.t;
+        best.object = b.leaf;
+        best.localNormal = b.localNormal;
+        return true;
+    };
+    if (o.kind <= GpuScene::Plane) {
+        Bound in{}, out{};
+        if (leafSpan(o, ray, in, out, index) && !take(in)) take(out);
+    } else if (o.kind == GpuScene::CsgObject) {
+        for (const auto& s : csgSpans(g, o, ray, maxStack)) {
+            if (take(s.first) || take(s.second) || s.first.t >= best.t) break;
+        }
+    } else if (o.kind == GpuScene::MeshObject && o.a != GpuScene::kNone) {
+        const Ray local(toLocal(o, ray.origin, 1), toLocal(o, ray.dir, 0));
+        std::vector<uint32_t> stack{o.a};
+        auto vertex = [&](uint32_t i) { return Vec3{g.vertices[4 * i], g.vertices[4 * i + 1], g.vertices[4 * i + 2]}; };
+        while (!stack.empty()) {
+            const uint32_t ni = stack.back();
+            stack.pop_back();
+            const GpuScene::Node& n = g.nodes[ni];
+            if (!AABB{{n.lo[0], n.lo[1], n.lo[2]}, {n.hi[0], n.hi[1], n.hi[2]}}.hit(local, tmin, best.t)) continue;
+            if (n.count == 0) {
+                stack.push_back(n.a);
+                stack.push_back(ni + 1);
+                continue;
+            }
+            for (uint32_t tri = n.a; tri < n.a + n.count; ++tri) {
+                const uint32_t* v = &g.triangles[6 * tri];
+                const Vec3 p0 = vertex(v[0]), e1 = vertex(v[1]) - p0, e2 = vertex(v[2]) - p0;
+                const Vec3 pv = cross(local.dir, e2);
+                const double det = dot(e1, pv);
+                if (det == 0) continue;
+                const Vec3 tv = local.origin - p0;
+                const double u = dot(tv, pv) / det;
+                const Vec3 qv = cross(tv, e1);
+                const double w = dot(local.dir, qv) / det;
+                const double t = dot(e2, qv) / det;
+                if (u < 0 || u > 1 || w < 0 || u + w > 1 || t <= tmin || t >= best.t) continue;
+                best = Hit{};
+                best.t = t;
+                best.object = index;
+                best.triangle = true;
+                best.worldNormal = normalToWorld(o, normalize(cross(e1, e2)));
+            }
+        }
+    }
+}
+
+Hit intersect(const GpuScene& g, const Ray& ray, double tmin, size_t& maxStack) {
+    Hit best;
+    std::vector<uint32_t> stack;
+    if (g.boundedCount > 0) stack.push_back(0);
+    while (!stack.empty()) {
+        const uint32_t ni = stack.back();
+        stack.pop_back();
+        const GpuScene::Node& n = g.nodes[ni];
+        if (!AABB{{n.lo[0], n.lo[1], n.lo[2]}, {n.hi[0], n.hi[1], n.hi[2]}}.hit(ray, tmin, best.t)) continue;
+        if (n.count == 0) {
+            stack.push_back(n.a);
+            stack.push_back(ni + 1);
+            continue;
+        }
+        for (uint32_t i = n.a; i < n.a + n.count; ++i) testObject(g, i, ray, tmin, best, maxStack);
+    }
+    for (uint32_t i = g.boundedCount; i < g.boundedCount + g.unboundedCount; ++i) testObject(g, i, ray, tmin, best, maxStack);
+    if (best.object != GpuScene::kNone && !best.triangle) {
+        const GpuScene::Object& o = g.objects[best.object];
+        best.worldNormal = normalToWorld(o, best.localNormal);
+        if (o.b == 1 && o.kind <= GpuScene::Plane) best.worldNormal = -best.worldNormal;
+    }
+    return best;
+}
+
+Vec3 diffuseOf(const GpuScene& g, uint32_t material) {
+    auto f = [&](int word) {
+        float v;
+        std::memcpy(&v, &g.materials[material * GpuScene::kMaterialWords + word], sizeof v);
+        return static_cast<double>(v);
+    };
+    return {f(4), f(5), f(6)};
+}
+
+}  // namespace gpuref
+
+TEST(gpu_scene_matches_cpu_intersections) {
+    {
+        std::ofstream f("gpu_test_tetra.obj");
+        f << "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n";
+    }
+    Scene scene;
+    parseSceneString(
+        "OBJECTS[ CAMERA{ POSITION(0 2 -12) LOOKAT(0 0 0) } LIGHT{ POSITION(0 9 0) }\n"
+        "PLANE{ POSITION(0 -2 0) MATERIAL(diffuse=0.1 0.2 0.3;) }\n"
+        "SPHERE{ POSITION(-3 0 0) DIMENSIONS(1 0.5 1) ROTATION(10 20 30) MATERIAL(diffuse=0.4 0 0;) }\n"
+        "CONE{ POSITION(3 -1 0) ROTATION(-90 0 0) MATERIAL(diffuse=0 0.4 0;) }\n"
+        "BOOL< SUBSTRACT: CYLINDER{ DIMENSIONS(1 1 2) ROTATION(-90 0 0) MATERIAL(diffuse=0.9 0 0;) }\n"
+        "  BAR{ DIMENSIONS(0.2 3 0.2) POSITION(1 1 0) } SPHERE{ DIMENSIONS(0.6 0.6 0.6) POSITION(0 2 0) }\n"
+        "  BAR{ DIMENSIONS(2 0.1 0.1) POSITION(0 1 0) } POSITION(0 0 3) MATERIAL(diffuse=0.5 0.5 0;) >\n"
+        "BOOL< ADD: SPHERE{ POSITION(-1 0 -3) MATERIAL(diffuse=0.1 0.1 0.9;) }\n"
+        "  BOOL< MULTIPLY: BAR{ POSITION(1 0 -3) MATERIAL(diffuse=0.2 0.7 0.2;) }\n"
+        "    SPHERE{ DIMENSIONS(1.3 1.3 1.3) POSITION(1 0 -3) MATERIAL(diffuse=0.7 0.2 0.7;) } > >\n"
+        "BOOL< SUBSTRACT: BOOL< SUBSTRACT: BAR{} SPHERE{ DIMENSIONS(1.2 1.2 1.2) } >\n"
+        "  CYLINDER{ DIMENSIONS(0.5 0.5 3) POSITION(0 0 -1.5) } POSITION(0 0 -6) >\n"
+        "BOOL< MULTIPLY: BOOL< ADD: SPHERE{} BAR{ DIMENSIONS(0.5 0.5 2) } >\n"
+        "  BOOL< ADD: BAR{ DIMENSIONS(2 0.5 0.5) } CYLINDER{ DIMENSIONS(0.7 0.7 1) } > POSITION(-6 0 0) >\n"
+        "MESH{ file=gpu_test_tetra.obj; POSITION(4 1 -3) DIMENSIONS(1 2 1) MATERIAL(diffuse=0.3 0.3 0.3;) }\n"
+        "MESH{ file=gpu_test_tetra.obj; POSITION(-4 1 3) ROTATION(0 45 0) }\n"
+        "BOOL< ADD: PLANE{ ROTATION(0 0 90) POSITION(9 0 0) } SPHERE{ POSITION(9 0 0) } > ]",
+        ".", scene);
+    std::remove("gpu_test_tetra.obj");
+
+    GpuScene g;
+    std::string error;
+    CHECK(GpuScene::build(scene, g, error));
+    CHECK(error.empty());
+    CHECK(g.unboundedCount == 2);  // the floor and the union with a plane in it
+    CHECK(g.boundedCount + g.unboundedCount == scene.objectCount());
+    CHECK(g.meshCount == 1);  // both MESH objects share one copy of the triangles
+    CHECK(g.triangleCount == 4);
+    CHECK(g.csgPrograms == 5);
+    CHECK(g.csgStack == 2);  // only the intersection of two unions needs a second list
+    CHECK(g.lightCount == 1);
+
+    // The column-like BOOL: a cylinder minus three solids is one push and three
+    // "minus leaf" instructions; its leaves all wear the BOOL's material, and
+    // the subtracted ones have flipped normals.
+    bool foundColumn = false;
+    for (const GpuScene::Object& o : g.objects) {
+        if (o.kind != GpuScene::CsgObject || o.b != 4) continue;
+        const uint32_t* code = &g.misc[g.csgOffset + o.a];
+        if (code[0] >> 29 != GpuScene::Push || g.objects[code[0] & 0x1fffffff].kind != GpuScene::Cylinder) continue;
+        foundColumn = true;
+        for (int i = 0; i < 4; ++i) {
+            const GpuScene::Object& leaf = g.objects[code[i] & 0x1fffffff];
+            CHECK((code[i] >> 29) == (i == 0 ? GpuScene::Push : GpuScene::DifferenceLeaf));
+            CHECK(leaf.b == (i == 0 ? 0u : 1u));
+            CHECK_VEC(gpuref::diffuseOf(g, leaf.material), Vec3(0.5, 0.5, 0), 1e-6);
+        }
+    }
+    CHECK(foundColumn);
+
+    // Random rays through the scene hit the same surfaces in both.
+    Rng rng(7);
+    int hits = 0, mismatches = 0;
+    size_t maxStack = 0;
+    for (int i = 0; i < 20000; ++i) {
+        const Vec3 origin{rng.uniform() * 24 - 12, rng.uniform() * 10 - 3, rng.uniform() * 24 - 12};
+        const Vec3 target{rng.uniform() * 16 - 8, rng.uniform() * 4 - 2, rng.uniform() * 12 - 6};
+        const Ray ray(origin, normalize(target - origin));
+        SurfaceHit cpu;
+        const bool found = scene.intersect(ray, 1e-9, kInf, cpu);
+        const gpuref::Hit ref = gpuref::intersect(g, ray, 1e-9, maxStack);
+        bool same = found == (ref.object != GpuScene::kNone);
+        if (same && found) {
+            ++hits;
+            same = std::fabs(cpu.t - ref.t) <= 1e-4 * (1 + cpu.t) && dot(cpu.normal, ref.worldNormal) > 0.999 &&
+                   length(cpu.material->diffuse - gpuref::diffuseOf(g, g.objects[ref.object].material)) < 1e-6;
+        }
+        if (!same) ++mismatches;
+    }
+    CHECK(hits > 8000);
+    CHECK(mismatches <= 20);  // rays that graze an edge may go either way in single precision
+    CHECK(maxStack == 2);
+    std::printf("  %d hits, %d mismatches\n", hits, mismatches);
+}
+
+TEST(gpu_scene_rejects_too_deep_csg) {
+    // Alternating unions and intersections of equally deep operands cannot be
+    // flattened: each level needs one more span list.
+    std::function<std::string(int)> nested = [&](int level) -> std::string {
+        if (level == 0) return "SPHERE{ DIMENSIONS(1 0.8 0.6) }";
+        return std::string("BOOL< ") + (level % 2 ? "ADD: " : "MULTIPLY: ") + nested(level - 1) + " " +
+               nested(level - 1) + " POSITION(0.1 0 0) >";
+    };
+    for (int level : {4, 5}) {
+        Scene scene;
+        parseSceneString("OBJECTS[ " + nested(level) + " ]", ".", scene);
+        GpuScene g;
+        std::string error;
+        const bool ok = GpuScene::build(scene, g, error);
+        CHECK(ok == (level == 4));
+        if (ok) CHECK(g.csgStack == 4);
+        else CHECK(error.find("nested too deeply") != std::string::npos);
+    }
 }
 
 }  // namespace

@@ -13,7 +13,7 @@
   <header class="top">
     <div class="brand">
       <h1>C++ Ray Tracer</h1>
-      <p>A bachelor thesis ray tracer, compiled to WebAssembly and running on every core of your computer.</p>
+      <p>A bachelor thesis ray tracer, running on your GPU with WebGPU, or compiled to WebAssembly on every CPU core.</p>
     </div>
     <nav>
       <a href="https://github.com/Azer1652/CppRayTracer#the-scene-language">Scene language</a>
@@ -43,6 +43,13 @@
 
       <fieldset class="settings">
         <legend>Rendering</legend>
+        <label class="wide">Renderer
+          <select id="engine">
+            <option value="gpu">GPU (WebGPU compute shader)</option>
+            <option value="cpu">CPU (WebAssembly, one worker per core)</option>
+          </select>
+          <span id="engine-note" class="note"></span>
+        </label>
         <label>Size
           <select id="size-preset">
             <option value="scene">Scene default</option>

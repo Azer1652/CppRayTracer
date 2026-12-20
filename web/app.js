@@ -1,8 +1,12 @@
-// The page around the WebAssembly renderer: a pool of Web Workers (one per
-// core), each with its own copy of the scene, renders the image tile by tile.
-// Scenes are written into each worker's in-memory file system at the same
+// The page around the two renderers.
+//  * CPU: a pool of Web Workers (one per core), each with its own WebAssembly
+//    copy of the renderer and the scene, renders the image tile by tile.
+//  * GPU: one worker parses the scene and flattens it (GpuScene.cpp); gpu.js
+//    renders it with a WebGPU compute shader, one sample per pixel per pass.
+// Scenes are written into the workers' in-memory file systems at the same
 // paths they have on the site (scenes/...), so textures and meshes are found
 // exactly as the desktop program finds them.
+import { createGpuRenderer } from './gpu.js';
 
 const $ = (selector) => document.querySelector(selector);
 const ui = {
@@ -12,8 +16,9 @@ const ui = {
   depth: $('#depth'), lightSamples: $('#light-samples'), gamma: $('#gamma'), shadows: $('#shadows'),
   render: $('#render'), stop: $('#stop'), download: $('#download'),
   progress: $('#progress'), status: $('#status'), canvas: $('#canvas'), drop: $('#drop'),
+  engine: $('#engine'), engineNote: $('#engine-note'),
 };
-const ctx2d = ui.canvas.getContext('2d');
+const ctx2d = ui.canvas.getContext('2d', { willReadFrequently: true });
 
 const TILE = 32;
 const LARGE_FILES = 16e6;  // with this many bytes of meshes/textures, use at most 4 workers (memory)
@@ -27,6 +32,35 @@ const originalText = new Map();           // scene path -> text as loaded
 const editedText = new Map();             // scene path -> text with the visitor's edits
 let current = null;                       // the selected scene entry
 let fileVersion = 0;
+
+// ---------------------------------------------------------------- renderer
+const query = new URLSearchParams(location.search);
+let engine = 'cpu';
+let gpu = null;
+let gpuScene = { key: null, info: null };  // the scene the GPU holds
+const gpuReady = (async () => {
+  if (query.get('engine') === 'cpu') {
+    ui.engineNote.textContent = 'The CPU renderer was chosen in the address (?engine=cpu).';
+    return;
+  }
+  try {
+    gpu = await createGpuRenderer();
+    engine = 'gpu';
+    ui.engineNote.textContent = `Rendering on ${gpu.adapterName}.`;
+  } catch (error) {
+    disableGpu(error.message);
+    console.warn('WebGPU renderer unavailable:', error);
+  }
+  ui.engine.value = engine;
+})();
+
+function disableGpu(why) {
+  gpu = null;
+  engine = 'cpu';
+  ui.engine.value = 'cpu';
+  ui.engine.querySelector('option[value=gpu]').disabled = true;
+  ui.engineNote.textContent = `${why.replace(/\.?$/, '.')} The CPU renderer is used instead.`;
+}
 
 // ------------------------------------------------------------------ workers
 const workers = [];
@@ -47,6 +81,16 @@ function onWorkerMessage(state, m) {
   if (m.type === 'fatal') return fail('The renderer could not start: ' + m.message);
   if (!job || m.job !== job.id || job.finished) return;  // from a render that was stopped or replaced
   if (m.type === 'error') return fail('The renderer failed: ' + m.message);
+  if (job.kind === 'gpu') {
+    if (m.type === 'loaded') {
+      if (m.ok) {
+        state.loadedKey = job.loadKey;
+        if (m.info) state.info = m.info;
+      }
+      job.onLoaded(m);
+    }
+    return;
+  }
   if (m.type === 'loaded') {
     if (!m.ok) {
       state.loadedKey = null;
@@ -97,6 +141,7 @@ async function render() {
   if (!current) return;
   const id = ++jobId;
   if (job) job.finished = true;
+  if (gpu) gpu.stop();
   clearMessages();
   const settings = readSettings();
   const text = ui.editor.value;
@@ -111,10 +156,96 @@ async function render() {
     return;
   }
   if (id !== jobId) return;
+  const loadKey = JSON.stringify([path, text, files.map((f) => [f.path, f.version])]);
+  if (engine === 'gpu' && gpu) renderGpu(id, settings, text, path, files, loadKey);
+  else renderCpu(id, settings, text, path, files, loadKey);
+}
 
+function sizeCanvas(width, height) {
+  if (ui.canvas.width !== width || ui.canvas.height !== height) {
+    ui.canvas.width = width;
+    ui.canvas.height = height;
+  }
+}
+
+function sendLoad(state, id, path, text, files, forGpu) {
+  const fresh = files.filter((f) => state.sent.get(f.path) !== f.version);
+  for (const f of fresh) state.sent.set(f.path, f.version);
+  state.loadedKey = null;  // until this load succeeds
+  state.configKey = null;  // loading a scene discards the worker's render settings
+  state.worker.postMessage({ type: 'load', job: id, path, text, files: fresh.map((f) => ({ path: f.path, data: f.data })), gpu: forGpu });
+}
+
+async function renderGpu(id, settings, text, path, files, loadKey) {
+  job = { id, kind: 'gpu', loadKey, info: null, finished: false, start: performance.now(), name: current.name, samples: settings.samples };
+  ui.stop.disabled = false;
+  ui.download.disabled = true;
+  if (gpuScene.key !== loadKey) {
+    setStatus('Loading the scene…', 0);
+    const state = workers[0];
+    state.job = id;
+    state.ready = false;
+    const reuse = state.loadedKey === loadKey;  // this worker has the scene already
+    const m = await new Promise((resolve) => {
+      job.onLoaded = resolve;
+      if (reuse) state.worker.postMessage({ type: 'export', job: id });
+      else sendLoad(state, id, path, text, files, true);
+    });
+    if (id !== jobId || job.finished) return;
+    if (!m.info) m.info = state.info;
+    if (!m.ok) {
+      showParseError(m.info.error);
+      return finish('error');
+    }
+    if (m.gpu.error) {
+      addMessage('warning', `The GPU cannot render this scene: ${m.gpu.error}. It is rendered on the CPU instead.`);
+      showWarnings(m.info.warnings);
+      return renderCpu(id, settings, text, path, files, loadKey);
+    }
+    setStatus('Copying the scene to the GPU…', 0);
+    try {
+      gpu.setScene(m.gpu.header, m.gpu.buffers);
+    } catch (error) {
+      addMessage('warning', `The GPU cannot render this scene: ${error.message}. It is rendered on the CPU instead.`);
+      return renderCpu(id, settings, text, path, files, loadKey);
+    }
+    gpuScene = { key: loadKey, info: m.info };
+  }
+  job.info = gpuScene.info;
+  showWarnings(gpuScene.info.warnings);
+  sizeCanvas(settings.width, settings.height);
+  job.start = performance.now();
+  const gpuSettings = { width: settings.width, height: settings.height, samples: settings.samples, depth: settings.depth,
+    lightSamples: settings.lightSamples, shadows: settings.shadows, gamma: settings.gamma, minWeight: 0.002, seed: 1 };
+  try {
+    const result = await gpu.render(gpuSettings, {
+      onFrame: (frame) => {
+        if (id === jobId) ctx2d.putImageData(new ImageData(frame.rgba, frame.width, frame.height), 0, 0);
+      },
+      onProgress: (sample, fraction) => {
+        if (id !== jobId || job.finished) return;
+        const elapsed = (performance.now() - job.start) / 1000;
+        setStatus(`Sample ${sample + 1} of ${settings.samples} · ${elapsed.toFixed(1)} s · GPU`, (sample + fraction) / settings.samples);
+      },
+    });
+    if (id !== jobId || job.finished || result !== 'done') return;
+    job.seconds = (performance.now() - job.start) / 1000;
+    job.rays = await gpu.countRays();
+    if (id === jobId) finish('done');
+  } catch (error) {
+    if (id !== jobId) return;
+    // The GPU (or its driver) gave up: render on the CPU from now on.
+    console.error('GPU renderer failed:', error);
+    disableGpu(`The GPU stopped (${error.message})`);
+    gpuScene = { key: null, info: null };
+    addMessage('warning', 'The GPU stopped, so this image is rendered on the CPU.');
+    renderCpu(id, settings, text, path, files, loadKey);
+  }
+}
+
+function renderCpu(id, settings, text, path, files, loadKey) {
   const bytes = files.reduce((n, f) => n + f.size, 0);
   const used = bytes > LARGE_FILES ? workers.slice(0, Math.min(4, workers.length)) : workers;
-  const loadKey = JSON.stringify([path, text, files.map((f) => [f.path, f.version])]);
 
   // A quick one-sample pass first, so the image appears at once; then the real one.
   const final = { width: settings.width, height: settings.height, samples: settings.samples, depth: settings.depth,
@@ -124,12 +255,9 @@ async function render() {
   const queue = [];
   passes.forEach((_, pass) => tiles.forEach((rect, i) => queue.push({ pass, index: i, rect })));
 
-  if (ui.canvas.width !== settings.width || ui.canvas.height !== settings.height) {
-    ui.canvas.width = settings.width;
-    ui.canvas.height = settings.height;
-  }
+  sizeCanvas(settings.width, settings.height);
   job = {
-    id, passes, queue, gamma: settings.gamma, loadKey, info: null, rays: 0, inFlight: 0, finalDone: 0,
+    id, kind: 'cpu', passes, queue, gamma: settings.gamma, loadKey, info: null, rays: 0, inFlight: 0, finalDone: 0,
     total: tiles.length, drawn: new Int8Array(tiles.length).fill(-1), start: performance.now(), workers: used.length,
     finished: false, name: current.name,
   };
@@ -150,23 +278,25 @@ async function render() {
       dispatch(state);
       continue;
     }
-    const fresh = files.filter((f) => state.sent.get(f.path) !== f.version);
-    for (const f of fresh) state.sent.set(f.path, f.version);
-    state.loadedKey = null;  // until this load succeeds
-    state.configKey = null;  // loading a scene discards the worker's render settings
-    state.worker.postMessage({ type: 'load', job: id, path, text, files: fresh.map((f) => ({ path: f.path, data: f.data })) });
+    sendLoad(state, id, path, text, files, false);
   }
   for (const state of workers) if (!used.includes(state)) state.job = 0;
 }
 
+let finishedRenders = 0;  // for the tests
+
 function finish(how) {
   if (!job || job.finished) return;
   job.finished = true;
+  ++finishedRenders;
   ui.stop.disabled = true;
   if (how === 'done') {
-    const seconds = (performance.now() - job.start) / 1000;
+    const seconds = job.seconds ?? (performance.now() - job.start) / 1000;
     const mrays = job.rays / 1e6;
-    setStatus(`Rendered in ${seconds.toFixed(seconds < 10 ? 2 : 1)} s on ${job.workers} worker${job.workers > 1 ? 's' : ''} · ` +
+    const where = job.kind === 'gpu'
+      ? `on the GPU (${job.samples} sample${job.samples > 1 ? 's' : ''} per pixel)`
+      : `on ${job.workers} worker${job.workers > 1 ? 's' : ''}`;
+    setStatus(`Rendered in ${seconds.toFixed(seconds < 10 ? 2 : 1)} s ${where} · ` +
       `${formatRays(mrays)} rays (${(mrays / seconds).toFixed(1)} M rays/s)`, 1);
     ui.download.disabled = false;
   } else if (how === 'stopped') {
@@ -178,6 +308,7 @@ function finish(how) {
 }
 
 function stop() {
+  if (gpu) gpu.stop();
   if (job && !job.finished) finish('stopped');
 }
 
@@ -306,7 +437,8 @@ function applySceneDefaults(s) {
     ui.width.value = s.width || 512;
     ui.height.value = s.height || 512;
   }
-  ui.samples.value = String(s.samples || 4);
+  // The GPU renders many more samples in the same time; it shows each one as it goes.
+  ui.samples.value = String((engine === 'gpu' ? s.gpuSamples : s.samples) || 4);
   ui.depth.value = String(s.depth ?? 4);
   ui.lightSamples.value = String(s.lightSamples || 1);
 }
@@ -333,6 +465,7 @@ function readSettings() {
 function setEditor(text) {
   ui.editor.value = text;
   ui.editor.scrollTop = 0;
+  ui.editor.scrollLeft = 0;
   updateGutter();
   updateRevert();
 }
@@ -401,7 +534,9 @@ function showWarnings(warnings) {
 }
 
 function fail(message) {
+  if (job && !job.finished) ++finishedRenders;
   if (job) job.finished = true;
+  if (gpu) gpu.stop();
   clearMessages();
   addMessage('error', message);
   setStatus('Not rendered.', 0);
@@ -469,6 +604,22 @@ ui.download.addEventListener('click', () => {
   }, 'image/png');
 });
 
+ui.engine.addEventListener('change', () => {
+  engine = ui.engine.value;
+  if (current) applySceneDefaults(current.settings || {});
+  render();
+});
+
+// For the tests (web/test): the image and the renderer in use.
+window.rayTracer = {
+  engine: () => engine,
+  finished: () => finishedRenders,
+  image: () => {
+    const image = ctx2d.getImageData(0, 0, ui.canvas.width, ui.canvas.height);
+    return { width: image.width, height: image.height, data: Array.from(image.data) };
+  },
+};
+
 ui.sizePreset.addEventListener('change', () => {
   const v = ui.sizePreset.value;
   if (v === 'scene') applySceneDefaults(current?.settings || {});
@@ -514,7 +665,7 @@ window.addEventListener('hashchange', () => {
 
 // ---------------------------------------------------------------- start
 try {
-  await loadIndex();
+  await Promise.all([loadIndex(), gpuReady]);
   const wanted = decodeURIComponent(location.hash.slice(1));
   await selectScene(entryFor(wanted) ? wanted : index.defaultScene || index.scenes[0].path);
 } catch (error) {

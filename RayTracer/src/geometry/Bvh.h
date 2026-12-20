@@ -13,10 +13,18 @@ namespace rt {
 
 class Bvh {
 public:
+    struct Node {
+        AABB box;
+        uint32_t first = 0;  // leaf: first index into order(); interior: index of right child
+        uint32_t count = 0;  // > 0 for leaves; the left child of an interior node is the next node
+    };
+
     void build(const std::vector<AABB>& itemBounds);
     bool empty() const { return nodes_.empty(); }
     size_t nodeCount() const { return nodes_.size(); }
     const AABB& rootBounds() const { return nodes_.front().box; }
+    const std::vector<Node>& nodes() const { return nodes_; }
+    const std::vector<uint32_t>& order() const { return order_; }  // item indices, leaf by leaf
 
     // Finds the closest hit. `test(item, tmin, tmax)` must return true when it
     // found a hit closer than tmax and lower tmax to that distance.
@@ -24,12 +32,6 @@ public:
     bool closest(const Ray& ray, double tmin, double& tmax, TestFn&& test) const;
 
 private:
-    struct Node {
-        AABB box;
-        uint32_t first = 0;  // leaf: first index into order_; interior: index of right child
-        uint32_t count = 0;  // > 0 for leaves
-    };
-
     void buildRecursive(uint32_t nodeIndex, uint32_t begin, uint32_t end, const std::vector<AABB>& boxes,
                         const std::vector<Vec3>& centroids, int depth);
 

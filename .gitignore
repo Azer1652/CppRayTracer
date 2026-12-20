@@ -16,3 +16,4 @@ __pycache__/
 
 # The web version assembled by web/build_site.py
 /site/
+/node_modules/

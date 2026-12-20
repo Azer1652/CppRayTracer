@@ -20,6 +20,7 @@ public:
 
     int width() const { return width_; }
     int height() const { return height_; }
+    const std::vector<Color>& texels() const { return texels_; }  // row by row, top row first
 
 private:
     Color texel(int x, int y) const { return texels_[static_cast<size_t>(y) * width_ + x]; }
