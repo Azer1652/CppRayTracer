@@ -1,0 +1,55 @@
+name: Web version
+
+# Builds the renderer for WebAssembly, checks that it draws exactly the same
+# images as the native program, and publishes web/ with the scenes on GitHub
+# Pages (Settings > Pages > Source: GitHub Actions).
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Emscripten
+        run: sudo apt-get update && sudo apt-get install -y emscripten
+      - name: Build the native renderer (the reference for the test)
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DRT_PREVIEW=OFF -DRT_BUILD_TESTS=OFF
+          cmake --build build --parallel
+      - name: Build the WebAssembly renderer
+        run: |
+          emcmake cmake -S . -B build-web -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-web --parallel
+      - name: Compare WebAssembly and native images
+        run: node web/test/compare.mjs build-web build/raytracer
+      - name: Assemble the site
+        run: python3 web/build_site.py build-web site
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

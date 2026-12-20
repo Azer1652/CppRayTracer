@@ -8,6 +8,10 @@ reads scenes in its own small scene language (`.sdl`), traces them with
 Whitted-style recursive ray tracing and writes PNG, JPG, BMP, TGA or PPM images,
 optionally showing the image in a window while it renders.
 
+**[Try it in your browser](https://azer1652.github.io/CppRayTracer/)**: the same
+renderer compiled to WebAssembly, with every scene below and an editor (see
+[the web version](#the-web-version)).
+
 * Spheres, boxes, cylinders, cones and planes, freely scaled, rotated and moved
 * Constructive solid geometry: union, difference and intersection of any of them, nested as deep as you like
 * Triangle meshes from OBJ and PLY files (the Stanford dragon, 871,414 triangles, renders in seconds)
@@ -15,7 +19,7 @@ optionally showing the image in a window while it renders.
 * Textures (PNG, JPG, BMP, TGA) with planar, box, spherical and cylindrical mapping, a 3D checkerboard and procedural ripples
 * Anti-aliasing, soft shadows from spherical lights and depth of field
 * A BVH (bounding volume hierarchy) over the scene and inside every mesh
-* Runs on Windows, Linux and macOS; tested with unit tests, scene tests and sanitizers in CI
+* Runs on Windows, Linux, macOS and in the browser; tested with unit tests, scene tests and sanitizers in CI
 
 ## The big scenes
 
@@ -92,6 +96,35 @@ python3 tools/fetch_dragon.py && ../build/raytracer scenes/Dragon.sdl -s 1280x72
 With the default settings (1 sample per pixel, depth 4, gamma 1.0) the classic
 scenes look like they did in 2017. Rendering is deterministic: the same
 scene, settings and seed always give the same image, whatever the number of threads.
+
+## The web version
+
+[azer1652.github.io/CppRayTracer](https://azer1652.github.io/CppRayTracer/) runs
+the renderer in the browser. Pick a scene or open your own, edit it, and render
+it with your choice of size, samples and bounces; parse errors link to the line
+in the editor. Meshes and textures can be dropped onto the page (the Stanford
+dragon too, after `fetch_dragon.py`). Nothing is uploaded: everything runs on
+your own computer.
+
+The C++ code is compiled to WebAssembly with [Emscripten](https://emscripten.org/)
+(`RayTracer/src/web/WebApi.cpp` is the interface). The page starts one Web
+Worker per CPU core, each with its own copy of the renderer and the scene, and
+hands out 32×32 tiles from the centre outwards: first a quick pass at one sample
+per pixel, then the real one. Every pixel has its own random sequence, so the
+image does not depend on which worker renders which tile, and it is the same,
+byte for byte, as the desktop program's. CI checks that on every push
+(`web/test/compare.mjs`), and `.github/workflows/pages.yml` publishes the site.
+In Chromium it renders about 1.5 times slower than the native build.
+
+To build and serve it yourself (Ubuntu 24.04: `apt install emscripten`, or the
+[emsdk](https://emscripten.org/docs/getting_started/downloads.html)):
+
+```sh
+emcmake cmake -S . -B build-web -DCMAKE_BUILD_TYPE=Release
+cmake --build build-web
+python3 web/build_site.py build-web site
+python3 -m http.server -d site 8000        # then open http://localhost:8000
+```
 
 ## The scene language
 
@@ -220,10 +253,12 @@ RayTracer/src/scene        camera, lights, materials, textures, the scene
 RayTracer/src/render       the renderer and images
 RayTracer/src/sdl          the scene language parser
 RayTracer/src/app          command line program and preview window
+RayTracer/src/web          the WebAssembly interface for the web version
 RayTracer/tests            unit tests
 RayTracer/scenes           showcase scenes, classic/ (2017), textures/, meshes/
 RayTracer/tools            scene generator, dragon download, 2017 scene migration
 RayTracer/third_party/stb  stb_image and stb_image_write
+web/                       the web version: page, Web Worker, site builder, test
 ```
 
 ## Credits

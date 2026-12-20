@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>C++ Ray Tracer in your browser</title>
+  <meta name="description" content="A Whitted-style ray tracer with constructive solid geometry, written in C++ as a bachelor thesis and compiled to WebAssembly. Edit a scene and render it in your browser.">
+  <link rel="stylesheet" href="style.css">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='13' cy='13' r='9' fill='%23e3ad5b'/%3E%3Ccircle cx='10' cy='10' r='3' fill='%23fff3d6'/%3E%3Cpath d='M20 20 L29 29' stroke='%23e3ad5b' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <h1>C++ Ray Tracer</h1>
+      <p>A bachelor thesis ray tracer, compiled to WebAssembly and running on every core of your computer.</p>
+    </div>
+    <nav>
+      <a href="https://github.com/Azer1652/CppRayTracer#the-scene-language">Scene language</a>
+      <a href="https://github.com/Azer1652/CppRayTracer">Source on GitHub</a>
+    </nav>
+  </header>
+
+  <main>
+    <section class="panel side" aria-label="Scene and settings">
+      <div class="row scene-row">
+        <label for="scene">Scene</label>
+        <select id="scene"></select>
+        <button id="open" type="button" class="ghost" title="Open .sdl scenes, OBJ/PLY meshes or textures">Open files…</button>
+        <input id="files" type="file" multiple hidden accept=".sdl,.txt,.obj,.ply,.png,.jpg,.jpeg,.bmp,.tga">
+      </div>
+      <p id="scene-description" class="description"></p>
+
+      <div class="editor-head">
+        <span>Scene file</span>
+        <button id="revert" type="button" class="link" hidden>Undo my changes</button>
+      </div>
+      <div class="editor" id="editor-box">
+        <pre id="gutter" aria-hidden="true"></pre>
+        <textarea id="editor" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Scene file"></textarea>
+      </div>
+      <div id="messages" class="messages" role="status" aria-live="polite"></div>
+
+      <fieldset class="settings">
+        <legend>Rendering</legend>
+        <label>Size
+          <select id="size-preset">
+            <option value="scene">Scene default</option>
+            <option value="640x360">640 × 360</option>
+            <option value="960x540">960 × 540</option>
+            <option value="1280x720">1280 × 720</option>
+            <option value="1920x1080">1920 × 1080</option>
+            <option value="512x512">512 × 512</option>
+            <option value="800x800">800 × 800</option>
+            <option value="custom">Custom</option>
+          </select>
+        </label>
+        <label class="dims">Width × height
+          <span><input id="width" type="number" min="16" max="4096" step="1" value="960" aria-label="Width"> × <input id="height" type="number" min="16" max="4096" step="1" value="540" aria-label="Height"></span>
+        </label>
+        <label>Samples per pixel
+          <select id="samples">
+            <option>1</option><option>4</option><option>9</option><option>16</option><option>36</option><option>64</option><option>100</option>
+          </select>
+        </label>
+        <label>Bounces
+          <input id="depth" type="number" min="0" max="16" step="1" value="4">
+        </label>
+        <label>Shadow rays per light
+          <select id="light-samples"><option>1</option><option>2</option><option>4</option><option>8</option></select>
+        </label>
+        <label>Gamma
+          <select id="gamma"><option value="1">1.0 (as in 2017)</option><option value="2.2">2.2</option></select>
+        </label>
+        <label class="check"><input id="shadows" type="checkbox" checked> Shadows</label>
+      </fieldset>
+      <p class="hint">Ctrl + Enter renders. Drop .sdl scenes, OBJ/PLY meshes or textures anywhere on the page.</p>
+    </section>
+
+    <section class="panel view" aria-label="Image">
+      <div class="toolbar">
+        <button id="render" type="button" class="primary">Render</button>
+        <button id="stop" type="button" disabled>Stop</button>
+        <button id="download" type="button" disabled>Download PNG</button>
+        <div class="status-box">
+          <div class="progress" aria-hidden="true"><div id="progress"></div></div>
+          <span id="status" role="status" aria-live="polite">Starting…</span>
+        </div>
+      </div>
+      <div class="stage">
+        <canvas id="canvas" width="960" height="540" aria-label="Rendered image"></canvas>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    Ray tracer by Janssens Arthur, bachelor thesis 2016–2017, reworked in 2026 ·
+    images and textures decoded with <a href="https://github.com/nothings/stb">stb</a> ·
+    everything runs locally in your browser; nothing is uploaded.
+  </footer>
+
+  <div id="drop" class="drop" hidden><div>Drop scenes, meshes or textures</div></div>
+</body>
+</html>

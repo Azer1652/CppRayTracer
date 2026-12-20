@@ -12,9 +12,17 @@ option(RT_BUILD_TESTS "Build the unit tests" ON)
 option(RT_PREVIEW "Build the live preview window if OpenGL and GLUT are available" ON)
 option(RT_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 
-find_package(Threads REQUIRED)
-
 set(RT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/RayTracer)
+
+if(EMSCRIPTEN)
+  # WebAssembly build for the web version (web/). No threads:
+  # the page runs one instance per Web Worker instead. Native wasm exception
+  # handling keeps the parser's exceptions cheap.
+  add_compile_options(-fwasm-exceptions)
+  add_link_options(-fwasm-exceptions)
+else()
+  find_package(Threads REQUIRED)
+endif()
 
 add_library(rtcore STATIC
   ${RT_DIR}/src/math/Transform.cpp
@@ -33,7 +41,9 @@ add_library(rtcore STATIC
   ${RT_DIR}/src/stb_impl.cpp
 )
 target_include_directories(rtcore PUBLIC ${RT_DIR}/src)
-target_link_libraries(rtcore PUBLIC Threads::Threads)
+if(NOT EMSCRIPTEN)
+  target_link_libraries(rtcore PUBLIC Threads::Threads)
+endif()
 
 if(MSVC)
   target_compile_options(rtcore PUBLIC /W4 /permissive- /utf-8)
@@ -45,6 +55,17 @@ endif()
 if(RT_SANITIZE AND NOT MSVC)
   target_compile_options(rtcore PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined)
   target_link_options(rtcore PUBLIC -fsanitize=address,undefined)
+endif()
+
+if(EMSCRIPTEN)
+  # rtweb.js + rtweb.wasm: the renderer as a module for web/worker.js (and Node, for the tests).
+  add_executable(rtweb ${RT_DIR}/src/web/WebApi.cpp)
+  target_link_libraries(rtweb PRIVATE rtcore)
+  target_link_options(rtweb PRIVATE
+    -sMODULARIZE=1 -sEXPORT_NAME=createRayTracer -sENVIRONMENT=web,worker,node
+    -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4GB -sFORCE_FILESYSTEM=1
+    "-sEXPORTED_RUNTIME_METHODS=['FS','cwrap','UTF8ToString']")
+  return()
 endif()
 
 # Command-line renderer, optionally with the GLUT preview window.

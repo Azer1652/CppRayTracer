@@ -13,3 +13,6 @@ CMakeUserPresets.json
 RayTracer/scenes/meshes/dragon*.ply
 
 __pycache__/
+
+# The web version assembled by web/build_site.py
+/site/

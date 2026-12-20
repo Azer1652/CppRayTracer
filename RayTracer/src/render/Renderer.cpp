@@ -133,7 +133,9 @@ Color Renderer::renderPixel(int x, int y, Context& ctx) const {
                   static_cast<uint64_t>(x) * 2654435761u + static_cast<uint64_t>(y));
     if (spp == 1) {
         // One ray through the pixel centre: noise-free, like the original.
-        const Ray ray = camera_.generate(x + 0.5, y + 0.5, ctx.rng.uniform(), ctx.rng.uniform());
+        const double lensU = ctx.rng.uniform();  // drawn one per statement: the order in which
+        const double lensV = ctx.rng.uniform();  // function arguments are evaluated varies by compiler
+        const Ray ray = camera_.generate(x + 0.5, y + 0.5, lensU, lensV);
         return trace(ray, settings_.maxDepth, 1.0, ctx);
     }
     // Stratified (jittered grid) supersampling.
@@ -148,7 +150,9 @@ Color Renderer::renderPixel(int x, int y, Context& ctx) const {
             jx = ctx.rng.uniform();
             jy = ctx.rng.uniform();
         }
-        const Ray ray = camera_.generate(x + jx, y + jy, ctx.rng.uniform(), ctx.rng.uniform());
+        const double lensU = ctx.rng.uniform();
+        const double lensV = ctx.rng.uniform();
+        const Ray ray = camera_.generate(x + jx, y + jy, lensU, lensV);
         sum += trace(ray, settings_.maxDepth, 1.0, ctx);
     }
     return sum / spp;
@@ -210,7 +214,11 @@ Color Renderer::shade(const Ray& ray, const SurfaceHit& hit, int depth, double w
         Color sum;
         for (int s = 0; s < samples; ++s) {
             Vec3 lp = light.position;
-            if (light.radius > 0) lp += sampleSphere(ctx.rng.uniform(), ctx.rng.uniform()) * light.radius;
+            if (light.radius > 0) {
+                const double su = ctx.rng.uniform();
+                const double sv = ctx.rng.uniform();
+                lp += sampleSphere(su, sv) * light.radius;
+            }
             const Vec3 toLight = lp - p;
             const double dist = length(toLight);
             if (dist <= 0) continue;
