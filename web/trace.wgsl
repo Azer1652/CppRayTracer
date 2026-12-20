@@ -7,6 +7,14 @@
 // with a larger offset), its own random numbers, and at most MAX_SPANS spans
 // per CSG span list. Reflections and refractions are traced with an explicit
 // stack instead of recursion, so each bounce is still clamped as in 2017.
+//
+// Written for the GPU: there is one call of trace() in the whole shader, and
+// every ray goes through it (camera rays, reflections, refractions, shadow
+// rays), so the traversal is compiled once and the threads of a group meet
+// there; shading is a small state machine around it. trace() walks the
+// scene's BVH and the meshes' BVHs in one loop with one stack. Shadow rays
+// look for any surface rather than the closest: an opaque one ends them, a
+// transparent one dims the light (in any order, the product is the same).
 
 const BIG: f32 = 1e30;
 const NONE: u32 = 0xffffffffu;
@@ -14,9 +22,21 @@ const TMIN: f32 = 1e-6;
 const MAX_SPANS: u32 = 8u;
 const SLOTS: u32 = 5u;          // GpuScene::kMaxCsgStack span lists, plus one for a leaf operand
 const SLOT_SIZE: u32 = 16u;     // 2 * MAX_SPANS boundaries
-const BVH_STACK: u32 = 48u;
+const MERGED: u32 = 80u;        // SLOTS * SLOT_SIZE: where combine() builds its result
+// GpuScene::kMaxTraversalStack. Deep enough for every scene here (Temple
+// needs at most 43), and over 256 bytes: some drivers keep smaller arrays in
+// registers, which for this one would halve the threads a GPU core can run.
+const STACK: u32 = 72u;
 const MAX_FRAMES: u32 = 16u;    // deepest recursion; the page allows 16 bounces
 const PI: f32 = 3.14159265358979;
+
+// Stack entries of trace(): a node index and what it is.
+const TAG_SCENE: u32 = 0x00000000u;    // a node of the scene's BVH
+const TAG_MESH: u32 = 0x40000000u;     // a node of the BVH of the mesh being visited
+const TAG_INSTANCE: u32 = 0x80000000u; // a mesh object still to visit
+const TAG_RESTORE: u32 = 0xc0000000u;  // done with a mesh: back to the world ray
+const TAG_MASK: u32 = 0xc0000000u;
+const INDEX_MASK: u32 = 0x3fffffffu;
 
 struct Params {
   width: u32, height: u32, sampleIndex: u32, spp: u32,
@@ -212,16 +232,19 @@ fn localSpan(kind: u32, o: vec3f, d: vec3f) -> Span {
       let a = d.x * d.x + d.y * d.y - d.z * d.z;
       let b = 2.0 * (o.x * d.x + o.y * d.y - o.z * d.z);
       let c = o.x * o.x + o.y * o.y - o.z * o.z;
+      // Up to two pieces of the double cone, (a0, a1) and (b0, b1).
       var pieces = 0u;
-      var u0 = array<f32, 2>(-BIG, -BIG);
-      var u1 = array<f32, 2>(BIG, BIG);
+      var a0 = -BIG;
+      var a1 = BIG;
+      var b0 = -BIG;
+      let b1 = BIG;
       if (abs(a) < 1e-7 * dot(d, d)) {
         if (abs(b) < 1e-30) {
           if (c > 0.0) { s.ok = false; return s; }
           pieces = 1u;
         } else {
           let r = -c / b;
-          if (b > 0.0) { u1[0] = r; } else { u0[0] = r; }
+          if (b > 0.0) { a1 = r; } else { a0 = r; }
           pieces = 1u;
         }
       } else {
@@ -235,9 +258,9 @@ fn localSpan(kind: u32, o: vec3f, d: vec3f) -> Span {
           var r2 = (-b + root) / (2.0 * a);
           if (r1 > r2) { let t = r1; r1 = r2; r2 = t; }
           if (a > 0.0) {
-            u0[0] = r1; u1[0] = r2; pieces = 1u;
+            a0 = r1; a1 = r2; pieces = 1u;
           } else {
-            u1[0] = r1; u0[1] = r2; pieces = 2u;
+            a1 = r1; b0 = r2; pieces = 2u;
           }
         }
       }
@@ -247,7 +270,7 @@ fn localSpan(kind: u32, o: vec3f, d: vec3f) -> Span {
       var best = -1.0;
       s.ok = false;
       for (var i = 0u; i < pieces; i++) {
-        var p = Span(true, u0[i], u1[i], 2u, 2u);
+        var p = Span(true, select(a0, b0, i == 1u), select(a1, b1, i == 1u), 2u, 2u);
         if (z.t0 > p.t0) { p.t0 = z.t0; p.f0 = z.f0; }
         if (z.t1 < p.t1) { p.t1 = z.t1; p.f1 = z.f1; }
         if (p.t0 > p.t1) { continue; }
@@ -285,29 +308,12 @@ fn faceNormal(face: u32, p: vec3f) -> vec3f {
 }
 
 // ----------------------------------------------------------------------- CSG
-// Span lists for the CSG programs: SLOTS lists of up to MAX_SPANS spans.
-// Boundary 2i of a list is where span i is entered, 2i + 1 where it is left;
-// its id is leaf * 16 + face.
-var<private> spanT: array<f32, 80>;   // SLOTS * SLOT_SIZE
-var<private> spanId: array<u32, 80>;
+// Span lists for the CSG programs: SLOTS lists of up to MAX_SPANS spans,
+// then room for the list combine() is building. Boundary 2i of a list is
+// where span i is entered, 2i + 1 where it is left; its id is leaf * 16 + face.
+var<private> spanT: array<f32, 96>;
+var<private> spanId: array<u32, 96>;
 var<private> spanN: array<u32, 5>;
-var<private> outT: array<f32, 16>;
-var<private> outId: array<u32, 16>;
-
-// Puts a leaf's span into a slot, keeping only what can matter in (tmin, tmax).
-fn loadLeaf(slot: u32, leaf: u32, ray: Ray, tmin: f32, tmax: f32) {
-  let o = objects[leaf];
-  let s = localSpan(o.kind, toLocalPoint(o, ray.o), toLocalVector(o, ray.d));
-  spanN[slot] = 0u;
-  if (s.ok && s.t1 > tmin && s.t0 < tmax) {
-    let base = slot * SLOT_SIZE;
-    spanT[base] = s.t0;
-    spanId[base] = leaf * 16u + s.f0;
-    spanT[base + 1u] = s.t1;
-    spanId[base + 1u] = leaf * 16u + s.f1;
-    spanN[slot] = 1u;
-  }
-}
 
 fn inside(op: u32, a: bool, b: bool) -> bool {
   switch op {
@@ -360,179 +366,245 @@ fn combine(op: u32, k: u32) {
     } else {
       let sliver = 4e-6 * (1.0 + abs(curT));  // gaps and slivers this thin are rounding errors
       if (t - curT > sliver) {
-        if (n > 0u && curT - outT[2u * n - 1u] <= sliver) {
-          outT[2u * n - 1u] = t;
-          outId[2u * n - 1u] = id;
+        if (n > 0u && curT - spanT[MERGED + 2u * n - 1u] <= sliver) {
+          spanT[MERGED + 2u * n - 1u] = t;
+          spanId[MERGED + 2u * n - 1u] = id;
         } else if (n < MAX_SPANS) {
-          outT[2u * n] = curT; outId[2u * n] = curId;
-          outT[2u * n + 1u] = t; outId[2u * n + 1u] = id;
+          spanT[MERGED + 2u * n] = curT; spanId[MERGED + 2u * n] = curId;
+          spanT[MERGED + 2u * n + 1u] = t; spanId[MERGED + 2u * n + 1u] = id;
           n++;
         }
       }
     }
   }
   for (var i = 0u; i < 2u * n; i++) {
-    spanT[ba + i] = outT[i];
-    spanId[ba + i] = outId[i];
+    spanT[ba + i] = spanT[MERGED + i];
+    spanId[ba + i] = spanId[MERGED + i];
   }
   spanN[k] = n;
 }
 
-fn intersectCsg(o: Object, ray: Ray, tmin: f32, hit: ptr<function, Hit>) {
-  var top = 0u;  // lists on the stack
-  for (var i = 0u; i < o.b; i++) {
-    let word = misc[P.csgOffset + o.a + i];
-    let op = word >> 29u;
-    let leaf = word & 0x1fffffffu;
-    if (op == 0u) {
-      loadLeaf(top, leaf, ray, tmin, (*hit).t);
-      top++;
-    } else if (op >= 5u) {
-      if (spanN[top - 1u] == 0u && op != 5u) { continue; }  // nothing left to subtract from or intersect
-      loadLeaf(top, leaf, ray, tmin, (*hit).t);
-      combine(op - 4u, top - 1u);
-    } else {
-      combine(op, top - 2u);
-      top--;
-    }
+// --------------------------------------------------------------- the query
+// What a shadow ray lets through, and whether something opaque blocked it.
+var<private> shadowLight: vec3f;
+var<private> occluded: bool;
+
+// A shadow ray passes through a surface of `obj`.
+fn passThrough(obj: u32) {
+  let m = objects[obj].material;
+  let transparency = materials[m].transparency;
+  if (transparency <= 0.0) {
+    occluded = true;
+    return;
   }
-  let n = spanN[0] * 2u;
-  for (var i = 0u; i < n; i++) {
-    let t = spanT[i];
-    if (t >= (*hit).t) { return; }
-    if (t > tmin) {
-      *hit = Hit(t, spanId[i] / 16u, spanId[i] % 16u, NONE, 0.0, 0.0);
-      return;
-    }
-  }
+  shadowLight *= materials[m].tint * transparency;
+  if (maxComponent(shadowLight) < 1e-3) { occluded = true; }
 }
 
-// --------------------------------------------------------------------- meshes
-fn intersectMesh(index: u32, o: Object, ray: Ray, tmin: f32, hit: ptr<function, Hit>) {
-  if (o.a == NONE) { return; }
-  let lo = toLocalPoint(o, ray.o);
-  let ld = toLocalVector(o, ray.d);
-  let inv = safeInverse(ld);
-  var stackNode: array<u32, BVH_STACK>;
-  var stackT: array<f32, BVH_STACK>;
-  let root = nodes[o.a];
-  let t0 = boxEntry(root.lo, root.hi, lo, inv, tmin, (*hit).t);
-  if (t0 >= BIG) { return; }
-  stackNode[0] = o.a;
-  stackT[0] = t0;
-  var sp = 1u;
+// The closest surface along the ray in (tmin, tmax); or, for a shadow ray,
+// the light that gets through (shadowLight, occluded).
+fn trace(ray: Ray, tmin: f32, tmax: f32, shadow: bool) -> Hit {
+  var hit = Hit(tmax, NONE, 0u, NONE, 0.0, 0.0);
+  shadowLight = vec3f(1.0);
+  occluded = false;
+  let worldInv = safeInverse(ray.d);
+  // The ray in the space of the BVH being walked (a mesh's, inside a mesh).
+  var o = ray.o;
+  var d = ray.d;
+  var inv = worldInv;
+  var instance = NONE;
+  var stack: array<u32, STACK>;
+  var sp = 0u;
+  var node = select(NONE, TAG_SCENE, P.boundedCount > 0u);
+  var check = true;  // test the node's own box: it may have waited on the stack while hit.t shrank
+  var unboundedLeft = P.unboundedCount > 0u;
   loop {
-    if (sp == 0u) { break; }
-    sp--;
-    if (stackT[sp] > (*hit).t) { continue; }
-    let ni = stackNode[sp];
-    let n = nodes[ni];
-    if (n.count > 0u) {
-      for (var k = n.a; k < n.a + n.count; k++) {
+    var first = 0u;
+    var count = 0u;
+    var meshLeaf = false;
+    if (node == NONE) {
+      if (sp > 0u) {
+        sp--;
+        let e = stack[sp];
+        let tag = e & TAG_MASK;
+        if (tag == TAG_RESTORE) {
+          o = ray.o;
+          d = ray.d;
+          inv = worldInv;
+          instance = NONE;
+          continue;
+        }
+        if (tag == TAG_INSTANCE) {
+          instance = e & INDEX_MASK;
+          let io = objects[instance];
+          o = toLocalPoint(io, ray.o);
+          d = toLocalVector(io, ray.d);
+          inv = safeInverse(d);
+          stack[sp] = TAG_RESTORE;
+          sp++;
+          node = TAG_MESH | io.a;
+        } else {
+          node = e;
+        }
+        check = true;
+      } else if (unboundedLeft) {
+        // Last, the objects outside the BVH (planes and what contains them).
+        unboundedLeft = false;
+        first = P.boundedCount;
+        count = P.unboundedCount;
+      } else {
+        break;
+      }
+    }
+    if (node != NONE) {
+      let index = node & INDEX_MASK;
+      let tag = node & TAG_MASK;
+      let n = nodes[index];
+      if (check && boxEntry(n.lo, n.hi, o, inv, tmin, hit.t) >= BIG) {
+        node = NONE;
+        continue;
+      }
+      check = false;
+      if (n.count == 0u) {
+        // Go on with the nearer child; keep the farther one for later.
+        let left = index + 1u;
+        let right = n.a;
+        let tl = boxEntry(nodes[left].lo, nodes[left].hi, o, inv, tmin, hit.t);
+        let tr = boxEntry(nodes[right].lo, nodes[right].hi, o, inv, tmin, hit.t);
+        if (tl < BIG && tr < BIG) {
+          let leftFirst = tl <= tr;
+          node = tag | select(right, left, leftFirst);
+          if (sp < STACK) {  // always: GpuScene checks the depth of the BVHs
+            stack[sp] = tag | select(left, right, leftFirst);
+            sp++;
+          }
+        } else if (tl < BIG) {
+          node = tag | left;
+        } else if (tr < BIG) {
+          node = tag | right;
+        } else {
+          node = NONE;
+        }
+        continue;
+      }
+      first = n.a;
+      count = n.count;
+      meshLeaf = tag == TAG_MESH;
+      node = NONE;
+    }
+
+    if (meshLeaf) {
+      for (var k = first; k < first + count; k++) {
         // Moller-Trumbore, with a hair of tolerance so rays do not slip
         // between neighbouring triangles.
         let b = k * 6u;
         let p0 = verts[tris[b]].xyz;
         let e1 = verts[tris[b + 1u]].xyz - p0;
         let e2 = verts[tris[b + 2u]].xyz - p0;
-        let pv = cross(ld, e2);
+        let pv = cross(d, e2);
         let det = dot(e1, pv);
         if (det == 0.0) { continue; }
         let invDet = 1.0 / det;
-        let tv = lo - p0;
+        let tv = o - p0;
         let u = dot(tv, pv) * invDet;
         if (u < -1e-6 || u > 1.000001) { continue; }
         let qv = cross(tv, e1);
-        let v = dot(ld, qv) * invDet;
+        let v = dot(d, qv) * invDet;
         if (v < -1e-6 || u + v > 1.000001) { continue; }
         let t = dot(e2, qv) * invDet;
-        if (t <= tmin || t >= (*hit).t) { continue; }
-        *hit = Hit(t, index, 0u, k, u, v);
-      }
-      continue;
-    }
-    let left = ni + 1u;
-    let right = n.a;
-    let tl = boxEntry(nodes[left].lo, nodes[left].hi, lo, inv, tmin, (*hit).t);
-    let tr = boxEntry(nodes[right].lo, nodes[right].hi, lo, inv, tmin, (*hit).t);
-    if (sp + 2u > BVH_STACK) { continue; }
-    if (tl < BIG && tr < BIG) {
-      if (tl <= tr) {
-        stackNode[sp] = right; stackT[sp] = tr; stackNode[sp + 1u] = left; stackT[sp + 1u] = tl;
-      } else {
-        stackNode[sp] = left; stackT[sp] = tl; stackNode[sp + 1u] = right; stackT[sp + 1u] = tr;
-      }
-      sp += 2u;
-    } else if (tl < BIG) {
-      stackNode[sp] = left; stackT[sp] = tl; sp++;
-    } else if (tr < BIG) {
-      stackNode[sp] = right; stackT[sp] = tr; sp++;
-    }
-  }
-}
-
-// ---------------------------------------------------------------------- scene
-fn intersectObject(index: u32, ray: Ray, tmin: f32, hit: ptr<function, Hit>) {
-  let o = objects[index];
-  if (o.kind <= 4u) {
-    let s = localSpan(o.kind, toLocalPoint(o, ray.o), toLocalVector(o, ray.d));
-    if (!s.ok) { return; }
-    if (s.t0 > tmin && s.t0 < (*hit).t) {
-      *hit = Hit(s.t0, index, s.f0, NONE, 0.0, 0.0);
-    } else if (s.t1 > tmin && s.t1 < (*hit).t) {
-      *hit = Hit(s.t1, index, s.f1, NONE, 0.0, 0.0);
-    }
-  } else if (o.kind == 5u) {
-    intersectCsg(o, ray, tmin, hit);
-  } else {
-    intersectMesh(index, o, ray, tmin, hit);
-  }
-}
-
-fn intersectScene(ray: Ray, tmin: f32, tmax: f32) -> Hit {
-  var hit = Hit(tmax, NONE, 0u, NONE, 0.0, 0.0);
-  if (P.boundedCount > 0u) {
-    let inv = safeInverse(ray.d);
-    var stackNode: array<u32, BVH_STACK>;
-    var stackT: array<f32, BVH_STACK>;
-    let t0 = boxEntry(nodes[0].lo, nodes[0].hi, ray.o, inv, tmin, tmax);
-    var sp = 0u;
-    if (t0 < BIG) { stackNode[0] = 0u; stackT[0] = t0; sp = 1u; }
-    loop {
-      if (sp == 0u) { break; }
-      sp--;
-      if (stackT[sp] > hit.t) { continue; }
-      let ni = stackNode[sp];
-      let n = nodes[ni];
-      if (n.count > 0u) {
-        for (var i = n.a; i < n.a + n.count; i++) { intersectObject(i, ray, tmin, &hit); }
-        continue;
-      }
-      let left = ni + 1u;
-      let right = n.a;
-      let tl = boxEntry(nodes[left].lo, nodes[left].hi, ray.o, inv, tmin, hit.t);
-      let tr = boxEntry(nodes[right].lo, nodes[right].hi, ray.o, inv, tmin, hit.t);
-      if (sp + 2u > BVH_STACK) { continue; }
-      if (tl < BIG && tr < BIG) {
-        if (tl <= tr) {
-          stackNode[sp] = right; stackT[sp] = tr; stackNode[sp + 1u] = left; stackT[sp + 1u] = tl;
+        if (t <= tmin || t >= hit.t) { continue; }
+        if (shadow) {
+          passThrough(instance);
+          if (occluded) { break; }
         } else {
-          stackNode[sp] = left; stackT[sp] = tl; stackNode[sp + 1u] = right; stackT[sp + 1u] = tr;
+          hit = Hit(t, instance, 0u, k, u, v);
         }
-        sp += 2u;
-      } else if (tl < BIG) {
-        stackNode[sp] = left; stackT[sp] = tl; sp++;
-      } else if (tr < BIG) {
-        stackNode[sp] = right; stackT[sp] = tr; sp++;
+      }
+    } else {
+      for (var i = first; i < first + count; i++) {
+        let obj = objects[i];
+        if (obj.kind == 6u) {  // a mesh: visit it after this leaf
+          if (sp < STACK) {
+            stack[sp] = TAG_INSTANCE | i;
+            sp++;
+          }
+          continue;
+        }
+        // A primitive is a CSG program of one leaf, without the span lists.
+        let isCsg = obj.kind == 5u;
+        let steps = select(1u, obj.b, isCsg);
+        var top = 0u;
+        for (var k = 0u; k < steps; k++) {
+          var op = 0u;
+          var leaf = i;
+          if (isCsg) {
+            let word = misc[P.csgOffset + obj.a + k];
+            op = word >> 29u;
+            leaf = word & 0x1fffffffu;
+            // A leaf to subtract from or intersect with nothing changes nothing.
+            if (op >= 6u && spanN[top - 1u] == 0u) { continue; }
+          }
+          var combineWith = 0u;
+          if (op >= 1u && op <= 3u) {
+            top--;
+            combineWith = op;
+          } else {
+            let lo = objects[leaf];
+            let s = localSpan(lo.kind, toLocalPoint(lo, ray.o), toLocalVector(lo, ray.d));
+            if (!isCsg) {
+              if (!s.ok) { break; }
+              if (shadow) {
+                if (s.t0 > tmin && s.t0 < tmax) { passThrough(i); }
+                if (!occluded && s.t1 > tmin && s.t1 < tmax) { passThrough(i); }
+              } else if (s.t0 > tmin && s.t0 < hit.t) {
+                hit = Hit(s.t0, i, s.f0, NONE, 0.0, 0.0);
+              } else if (s.t1 > tmin && s.t1 < hit.t) {
+                hit = Hit(s.t1, i, s.f1, NONE, 0.0, 0.0);
+              }
+              break;
+            }
+            // Only what can matter in (tmin, hit.t) goes on the list.
+            spanN[top] = 0u;
+            if (s.ok && s.t1 > tmin && s.t0 < hit.t) {
+              let base = top * SLOT_SIZE;
+              spanT[base] = s.t0;
+              spanId[base] = leaf * 16u + s.f0;
+              spanT[base + 1u] = s.t1;
+              spanId[base + 1u] = leaf * 16u + s.f1;
+              spanN[top] = 1u;
+            }
+            if (op == 0u) {
+              top++;
+              continue;
+            }
+            combineWith = op - 4u;
+          }
+          combine(combineWith, top - 1u);
+        }
+        if (isCsg) {
+          let nb = spanN[0] * 2u;
+          for (var j = 0u; j < nb; j++) {
+            let t = spanT[j];
+            if (t >= hit.t) { break; }
+            if (t <= tmin) { continue; }
+            if (shadow) {
+              passThrough(spanId[j] / 16u);
+              if (occluded) { break; }
+            } else {
+              hit = Hit(t, spanId[j] / 16u, spanId[j] % 16u, NONE, 0.0, 0.0);
+              break;
+            }
+          }
+        }
+        if (occluded) { break; }
       }
     }
-  }
-  for (var i = P.boundedCount; i < P.boundedCount + P.unboundedCount; i++) {
-    intersectObject(i, ray, tmin, &hit);
+    if (occluded) { break; }
   }
   return hit;
 }
 
+// ------------------------------------------------------------------- shading
 struct Surface { normal: vec3f, local: vec3f, localNormal: vec3f, material: u32 }
 
 fn surfaceAt(ray: Ray, h: Hit) -> Surface {
@@ -569,7 +641,6 @@ fn background(d: vec3f) -> vec3f {
   return mix(P.horizon, P.background, sqrt(clamp(d.y, 0.0, 1.0)));
 }
 
-// ------------------------------------------------------------------- shading
 fn texel(base: u32, w: i32, h: i32, x: i32, y: i32, wrap: bool) -> vec3f {
   var xx = clamp(x, 0, w - 1);
   if (wrap) { xx = ((x % w) + w) % w; }
@@ -632,109 +703,129 @@ fn textureColor(m: Material, s: Surface) -> vec3f {
   return sampleTexture(m.texture, u * m.texScale, v * m.texScale, wrap);
 }
 
-// Gradient of the procedural ripples (rippleGradient in Renderer.cpp).
+// One wave of the procedural ripples (rippleGradient in Renderer.cpp).
+fn ripple(p: vec3f, scale: f32, dx: f32, dz: f32, freq: f32, amp: f32, phase: f32) -> vec3f {
+  let k = freq * scale;
+  let c = amp * cos(k * (dx * p.x + dz * p.z) + phase) * k;
+  return vec3f(c * dx, 0.3 * amp * k * cos(k * p.y + phase), c * dz);
+}
+
 fn rippleGradient(p: vec3f, scale: f32) -> vec3f {
-  var dx = array<f32, 6>(0.80, -0.45, 0.97, -0.70, 0.20, -0.93);
-  var dz = array<f32, 6>(0.60, 0.89, -0.24, -0.71, 0.98, 0.37);
-  var freq = array<f32, 6>(1.00, 1.73, 2.91, 4.37, 6.13, 8.71);
-  var amp = array<f32, 6>(1.00, 0.55, 0.33, 0.21, 0.14, 0.09);
-  var phase = array<f32, 6>(0.0, 1.7, 4.1, 2.3, 5.5, 0.9);
-  var g = vec3f(0.0);
-  for (var i = 0; i < 6; i++) {
-    let k = freq[i] * scale;
-    let c = amp[i] * cos(k * (dx[i] * p.x + dz[i] * p.z) + phase[i]) * k;
-    g.x += c * dx[i];
-    g.z += c * dz[i];
-    g.y += 0.3 * amp[i] * k * cos(k * p.y + phase[i]);
-  }
+  var g = ripple(p, scale, 0.80, 0.60, 1.00, 1.00, 0.0);
+  g += ripple(p, scale, -0.45, 0.89, 1.73, 0.55, 1.7);
+  g += ripple(p, scale, 0.97, -0.24, 2.91, 0.33, 4.1);
+  g += ripple(p, scale, -0.70, -0.71, 4.37, 0.21, 2.3);
+  g += ripple(p, scale, 0.20, 0.98, 6.13, 0.14, 5.5);
+  g += ripple(p, scale, -0.93, 0.37, 8.71, 0.09, 0.9);
   return g;
 }
 
-// Light that gets through to a light source: transparent objects pass some.
-fn transmittance(origin: vec3f, dir: vec3f, maxDist: f32) -> vec3f {
-  var t = vec3f(1.0);
-  let ray = Ray(origin, dir);
-  var tmin = TMIN;
-  for (var i = 0; i < 32; i++) {
-    rayCount++;
-    let h = intersectScene(ray, tmin, maxDist);
-    if (h.obj == NONE) { return t; }
-    let mi = objects[h.obj].material;
-    let transparency = materials[mi].transparency;
-    if (transparency <= 0.0) { return vec3f(0.0); }
-    t *= materials[mi].tint * transparency;
-    if (maxComponent(t) < 1e-3) { return vec3f(0.0); }
-    tmin = h.t + surfaceEpsilon(ray.o + ray.d * h.t);
+// The surface being shaded, kept while its shadow rays are traced.
+var<private> sPoint: vec3f;
+var<private> sNormal: vec3f;     // shading normal (rippled), facing the viewer
+var<private> sGeometric: vec3f;  // geometric normal facing the viewer
+var<private> sView: vec3f;       // towards the viewer: minus the ray's direction
+var<private> sDiffuse: vec3f;
+var<private> sMaterial: u32;
+var<private> sEntering: bool;
+var<private> sEps: f32;
+var<private> sColor: vec3f;      // light gathered so far
+var<private> sSum: vec3f;        // of the samples of the current light
+var<private> sLight: u32;        // the current light
+var<private> sSample: u32;       // samples taken of it
+var<private> sCarried: vec3f;    // what the shadow ray in flight brings if it gets through
+
+// Starts shading a hit: works out the surface and its colour without lights.
+fn beginSurface(ray: Ray, h: Hit) {
+  let s = surfaceAt(ray, h);
+  let m = materials[s.material];
+  sMaterial = s.material;
+  sPoint = ray.o + ray.d * h.t;
+  sEntering = dot(ray.d, s.normal) < 0.0;
+  sGeometric = select(-s.normal, s.normal, sEntering);
+  sView = -ray.d;
+  sNormal = sGeometric;
+  if (m.bump > 0.0) {
+    let g = rippleGradient(sPoint, m.bumpScale);
+    let perturbed = normalize(sGeometric - (g - sGeometric * dot(g, sGeometric)) * m.bump);
+    if (dot(perturbed, sView) > 0.02) { sNormal = perturbed; }
   }
-  return t;
+  sEps = surfaceEpsilon(sPoint);
+  sDiffuse = m.diffuse;
+  var emissive = m.emissive;
+  if ((m.flags & 2u) != 0u) {
+    let tex = textureColor(m, s);
+    if ((m.flags & 4u) != 0u) { emissive = tex; } else { sDiffuse = tex; }
+  }
+  sColor = emissive + P.ambient * m.ambient;
+  sLight = 0u;
+  sSample = 0u;
+  sSum = vec3f(0.0);
 }
 
-// Local shading at a hit, plus up to two rays still to trace (reflection
-// first, then refraction) with the factors their colours are added with.
+// Gathers light at the surface up to the next shadow ray to trace, which it
+// puts in *next; false when every light is done.
+fn nextShadowRay(next: ptr<function, Ray>, dist: ptr<function, f32>) -> bool {
+  let m = materials[sMaterial];
+  loop {
+    if (sLight >= P.lightCount) { break; }
+    let lb = P.lightsOffset + 8u * sLight;
+    let radius = bitcast<f32>(misc[lb + 3u]);
+    let samples = select(1u, P.lightSamples, radius > 0.0);
+    if (sSample >= samples) {
+      sColor += sSum / f32(samples);
+      sSum = vec3f(0.0);
+      sSample = 0u;
+      sLight++;
+      continue;
+    }
+    sSample++;
+    var lp = vec3f(bitcast<f32>(misc[lb]), bitcast<f32>(misc[lb + 1u]), bitcast<f32>(misc[lb + 2u]));
+    if (radius > 0.0) {
+      let su = rand();
+      let sv = rand();
+      lp += sampleSphere(su, sv) * radius;
+    }
+    let toLight = lp - sPoint;
+    let len = length(toLight);
+    if (len <= 0.0) { continue; }
+    let l = toLight / len;
+    let ndl = dot(sNormal, l);
+    if (ndl <= 0.0 || dot(sGeometric, l) <= 0.0) { continue; }
+    var c = sDiffuse * ndl;  // Lambert
+    let ndh = dot(sNormal, normalize(l + sView));
+    if (ndh > 0.0) { c += m.specular * pow(ndh, m.specExp); }  // Blinn-Phong highlight
+    let lcolor = vec3f(bitcast<f32>(misc[lb + 4u]), bitcast<f32>(misc[lb + 5u]), bitcast<f32>(misc[lb + 6u]));
+    if ((P.flags & 1u) == 0u) {
+      sSum += c * lcolor;
+      continue;
+    }
+    sCarried = c * lcolor;
+    *next = Ray(sPoint + sGeometric * sEps, l);
+    *dist = len;
+    return true;
+  }
+  return false;
+}
+
+// Up to two rays still to trace from a surface (reflection first, then
+// refraction) with the factors their colours are added with.
 struct Shaded {
   color: vec3f, count: u32,
   o0: vec3f, w0: f32, d0: vec3f, c0: vec3f,
   o1: vec3f, w1: f32, d1: vec3f, c1: vec3f,
 }
 
-fn shade(ray: Ray, h: Hit, depth: u32, weight: f32) -> Shaded {
+// Once the lights are done: the checkerboard, and the rays to trace next.
+fn endSurface(depth: u32, weight: f32) -> Shaded {
   var res: Shaded;
   res.count = 0u;
-  let s = surfaceAt(ray, h);
-  let m = materials[s.material];
-  let p = ray.o + ray.d * h.t;
-  let entering = dot(ray.d, s.normal) < 0.0;
-  let ng = select(-s.normal, s.normal, entering);  // geometric normal facing the viewer
-  let view = -ray.d;
-  var n = ng;
-  if (m.bump > 0.0) {
-    let g = rippleGradient(p, m.bumpScale);
-    let perturbed = normalize(ng - (g - ng * dot(g, ng)) * m.bump);
-    if (dot(perturbed, view) > 0.02) { n = perturbed; }
-  }
-  let eps = surfaceEpsilon(p);
-
-  var diffuse = m.diffuse;
-  var emissive = m.emissive;
-  if ((m.flags & 2u) != 0u) {
-    let tex = textureColor(m, s);
-    if ((m.flags & 4u) != 0u) { emissive = tex; } else { diffuse = tex; }
-  }
-
-  var color = emissive + P.ambient * m.ambient;
-  for (var li = 0u; li < P.lightCount; li++) {
-    let lb = P.lightsOffset + 8u * li;
-    let lpos = vec3f(bitcast<f32>(misc[lb]), bitcast<f32>(misc[lb + 1u]), bitcast<f32>(misc[lb + 2u]));
-    let radius = bitcast<f32>(misc[lb + 3u]);
-    let lcolor = vec3f(bitcast<f32>(misc[lb + 4u]), bitcast<f32>(misc[lb + 5u]), bitcast<f32>(misc[lb + 6u]));
-    let samples = select(1u, P.lightSamples, radius > 0.0);
-    var sum = vec3f(0.0);
-    for (var si = 0u; si < samples; si++) {
-      var lp = lpos;
-      if (radius > 0.0) {
-        let su = rand();
-        let sv = rand();
-        lp += sampleSphere(su, sv) * radius;
-      }
-      let toLight = lp - p;
-      let dist = length(toLight);
-      if (dist <= 0.0) { continue; }
-      let l = toLight / dist;
-      let ndl = dot(n, l);
-      if (ndl <= 0.0 || dot(ng, l) <= 0.0) { continue; }
-      var visibility = vec3f(1.0);
-      if ((P.flags & 1u) != 0u) {
-        visibility = transmittance(p + ng * eps, l, dist);
-        if (maxComponent(visibility) <= 0.0) { continue; }
-      }
-      var c = diffuse * ndl;  // Lambert
-      let ndh = dot(n, normalize(l + view));
-      if (ndh > 0.0) { c += m.specular * pow(ndh, m.specExp); }  // Blinn-Phong highlight
-      sum += c * lcolor * visibility;
-    }
-    color += sum / f32(samples);
-  }
-
+  let m = materials[sMaterial];
+  let p = sPoint;
+  let n = sNormal;
+  let ng = sGeometric;
+  let dir = -sView;
+  var color = sColor;
   if ((m.flags & 8u) != 0u) {  // 3D checkerboard
     let q = floor(p * m.checkerScale + vec3f(1e-4));
     let cell = i32(q.x) + i32(q.y) + i32(q.z);
@@ -747,17 +838,17 @@ fn shade(ray: Ray, h: Hit, depth: u32, weight: f32) -> Shaded {
     var kt = m.transparency;
     var refracted = vec3f(0.0);
     if (kt > 0.0) {
-      let n1 = select(m.ior, P.ior, entering);
-      let n2 = select(P.ior, m.ior, entering);
+      let n1 = select(m.ior, P.ior, sEntering);
+      let n2 = select(P.ior, m.ior, sEntering);
       let eta = n1 / n2;
-      let cosi = clamp(-dot(n, ray.d), 0.0, 1.0);
+      let cosi = clamp(-dot(n, dir), 0.0, 1.0);
       let k = 1.0 - eta * eta * (1.0 - cosi * cosi);
       if (k < 0.0) {
         kr += kt;  // total internal reflection
         kt = 0.0;
       } else {
         let cost = sqrt(k);
-        refracted = normalize(ray.d * eta + n * (eta * cosi - cost));  // Snell's law
+        refracted = normalize(dir * eta + n * (eta * cosi - cost));  // Snell's law
         if ((m.flags & 1u) != 0u) {
           let r0 = ((n1 - n2) / (n1 + n2)) * ((n1 - n2) / (n1 + n2));
           let c = select(cost, cosi, n1 <= n2);
@@ -771,21 +862,21 @@ fn shade(ray: Ray, h: Hit, depth: u32, weight: f32) -> Shaded {
     let wr = weight * kr * maxComponent(m.reflectTint);
     let wt = weight * kt * maxComponent(m.tint);
     if (kr > 1e-3 && wr >= P.minWeight) {
-      var dir = reflect(ray.d, n);
-      if (dot(dir, ng) <= 0.0) { dir = reflect(ray.d, ng); }
-      res.o0 = p + ng * eps;
-      res.d0 = dir;
+      var r = reflect(dir, n);
+      if (dot(r, ng) <= 0.0) { r = reflect(dir, ng); }
+      res.o0 = p + ng * sEps;
+      res.d0 = r;
       res.c0 = kr * m.reflectTint;
       res.w0 = wr;
       res.count = 1u;
     }
     if (kt > 1e-3 && wt >= P.minWeight) {
-      var dir = refracted;
-      if (dot(dir, ng) >= 0.0) { dir = ray.d; }  // a ripple pushed it res of the surface
+      var t = refracted;
+      if (dot(t, ng) >= 0.0) { t = dir; }  // a ripple pushed it out of the surface
       if (res.count == 0u) {
-        res.o0 = p - ng * eps; res.d0 = dir; res.c0 = kt * m.tint; res.w0 = wt;
+        res.o0 = p - ng * sEps; res.d0 = t; res.c0 = kt * m.tint; res.w0 = wt;
       } else {
-        res.o1 = p - ng * eps; res.d1 = dir; res.c1 = kt * m.tint; res.w1 = wt;
+        res.o1 = p - ng * sEps; res.d1 = t; res.c1 = kt * m.tint; res.w1 = wt;
       }
       res.count += 1u;
     }
@@ -815,16 +906,33 @@ fn radiance(primary: Ray) -> vec3f {
   var depth = min(P.maxDepth, MAX_FRAMES);
   var weight = 1.0;
   var ret = vec3f(0.0);
+  var shadowRay = false;
+  var tmax = BIG;
   loop {
     rayCount++;
-    let h = intersectScene(ray, TMIN, BIG);
-    if (h.obj == NONE) {
+    let h = trace(ray, TMIN, tmax, shadowRay);  // the only call: every ray is traced here
+    var done = false;  // the ray of the path has its colour (ret)
+    if (shadowRay) {
+      if (!occluded) { sSum += sCarried * shadowLight; }
+    } else if (h.obj == NONE) {
       ret = background(ray.d);
+      done = true;
     } else {
-      let r = shade(ray, h, depth, weight);
-      if (r.count == 0u) {
-        ret = finishColor(r.color);
-      } else {
+      beginSurface(ray, h);
+    }
+    if (!done) {
+      var next: Ray;
+      var dist: f32;
+      if (nextShadowRay(&next, &dist)) {
+        shadowRay = true;
+        ray = next;
+        tmax = dist;
+        continue;
+      }
+      shadowRay = false;
+      tmax = BIG;
+      let r = endSurface(depth, weight);
+      if (r.count > 0u) {
         frames[sp] = Frame(r.color, depth - 1u, r.c0, select(0u, 1u, r.count == 2u), r.c1, r.w1, r.o1, r.d1);
         sp++;
         ray = Ray(r.o0, r.d0);
@@ -832,10 +940,12 @@ fn radiance(primary: Ray) -> vec3f {
         weight = r.w0;
         continue;
       }
+      ret = finishColor(r.color);
     }
-    // A ray is finished: hand its colour to the surface that sent it.
+    // A ray of the path is finished: hand its colour to the surface that sent it.
+    var resumed = false;
     loop {
-      if (sp == 0u) { return ret; }
+      if (sp == 0u) { break; }
       let i = sp - 1u;
       frames[i].acc += frames[i].coef * ret;
       if (frames[i].pending == 1u) {
@@ -844,12 +954,15 @@ fn radiance(primary: Ray) -> vec3f {
         ray = Ray(frames[i].pOrigin, frames[i].pDir);
         depth = frames[i].depth;
         weight = frames[i].pWeight;
+        resumed = true;
         break;
       }
       ret = finishColor(frames[i].acc);
       sp = i;
     }
+    if (!resumed) { break; }
   }
+  return ret;
 }
 
 fn cameraRay(px: f32, py: f32, lensU: f32, lensV: f32) -> Ray {

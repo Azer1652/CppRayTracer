@@ -154,7 +154,7 @@ EMSCRIPTEN_KEEPALIVE int rt_gpu_export() {
          << ",\"boundedCount\":" << g.boundedCount << ",\"unboundedCount\":" << g.unboundedCount
          << ",\"lightCount\":" << g.lightCount << ",\"lightsOffset\":" << g.lightsOffset
          << ",\"texturesOffset\":" << g.texturesOffset << ",\"csgOffset\":" << g.csgOffset
-         << ",\"csgStack\":" << g.csgStack << ",\"nodes\":" << g.nodes.size()
+         << ",\"csgStack\":" << g.csgStack << ",\"traversalStack\":" << g.traversalStack << ",\"nodes\":" << g.nodes.size()
          << ",\"objects\":" << g.objects.size() << ",\"triangles\":" << g.triangleCount
          << ",\"meshes\":" << g.meshCount << ",\"textures\":" << g.textureCount << '}';
     g_message = json.str();

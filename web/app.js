@@ -44,9 +44,12 @@ const gpuReady = (async () => {
     return;
   }
   try {
+    if (navigator.gpu) ui.status.textContent = 'Preparing the GPU renderer…';
+    const start = performance.now();
     gpu = await createGpuRenderer();
     engine = 'gpu';
     ui.engineNote.textContent = `Rendering on ${gpu.adapterName}.`;
+    console.info(`WebGPU renderer ready in ${Math.round(performance.now() - start)} ms on ${gpu.adapterName}`);
   } catch (error) {
     disableGpu(error.message);
     console.warn('WebGPU renderer unavailable:', error);

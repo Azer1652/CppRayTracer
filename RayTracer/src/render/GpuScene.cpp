@@ -59,6 +59,7 @@ public:
             if (!object(*top[i], o)) return false;
             out_.objects[i] = o;
         }
+        if (!checkTraversalStack()) return false;
 
         // misc: lights, CSG programs, texture headers, texels.
         out_.lightsOffset = 0;
@@ -297,6 +298,43 @@ private:
     std::string& error_;
     Material defaultMaterial_ = Material::wall();
     std::map<const Material*, uint32_t> materials_;
+    // Interior nodes on the longest path from `root` down to a leaf.
+    int depth(uint32_t root) const {
+        int deepest = 0;
+        std::vector<std::pair<uint32_t, int>> todo{{root, 0}};
+        while (!todo.empty()) {
+            const auto [index, d] = todo.back();
+            todo.pop_back();
+            const GpuScene::Node& n = out_.nodes[index];
+            if (n.count > 0) {
+                deepest = std::max(deepest, d);
+            } else {
+                todo.push_back({index + 1, d + 1});
+                todo.push_back({n.a, d + 1});
+            }
+        }
+        return deepest;
+    }
+
+    // The shader walks the scene's BVH and the meshes' with one stack. It goes
+    // on with the nearer child and keeps the farther one, so a path down the
+    // scene's BVH leaves at most one entry per level; a leaf adds up to 4 mesh
+    // instances still to visit, entering a mesh one more entry, and the mesh's
+    // BVH one per level again.
+    bool checkTraversalStack() {
+        int sceneDepth = out_.boundedCount > 0 ? depth(0) : 0;
+        int meshDepth = 0;
+        for (const auto& [mesh, root] : meshRoots_) {
+            if (root != GpuScene::kNone) meshDepth = std::max(meshDepth, depth(root));
+        }
+        out_.traversalStack = sceneDepth + 4 + (out_.meshCount > 0 ? 1 + meshDepth : 0);
+        if (out_.traversalStack > GpuScene::kMaxTraversalStack)
+            return fail("the scene's bounding volume hierarchy is too deep for the GPU (a ray may need " +
+                        std::to_string(out_.traversalStack) + " stack entries; the GPU holds " +
+                        std::to_string(GpuScene::kMaxTraversalStack) + ")");
+        return true;
+    }
+
     std::map<const Texture*, uint32_t> textureIndex_;
     std::vector<const Texture*> textures_;
     std::map<const MeshData*, uint32_t> meshRoots_;

@@ -130,7 +130,29 @@ WGSL has no recursion, so reflected and refracted rays wait on a small stack,
 and every bounce is still clamped as in 2017. Each pass adds one sample per
 pixel to the image, so it sharpens while you watch; a pass is split into bands
 of rows that take a few tens of milliseconds each, which keeps the page
-responsive and the GPU's watchdog quiet.
+responsive and the GPU's watchdog quiet. On the GPU the scenes start at fewer
+samples per pixel than on the CPU (16 for the big ones); raise it for a cleaner
+image.
+
+The first version of the shader was a straight port, and GPUs ran it slowly. A
+GPU runs a shader on 32 or 64 pixels at once and keeps their variables in
+registers; the fewer registers the shader needs, the more groups of pixels it
+can keep in flight to hide memory latency. In the port, shadow rays and the
+other rays each walked the scene, the BVH's leaves and the objects outside it
+each tested objects, and CSG intersected shapes in two places. The compiler
+inlines every call, so the code that intersects a shape was copied eight times
+over: 160 KB of machine code that needed more registers than the GPU has and
+spilled the rest to memory. Now it is built around a single call to `trace`:
+shading is a small state machine that asks for the next ray to trace instead of
+tracing it itself; the scene's BVH and the meshes' BVHs are walked by one loop
+with one stack, nearer child first; shadow rays stop at the first opaque
+surface; and primitives go through the same code as CSG, so the shape code
+appears once. With AMD's compiler (Mesa's, for RDNA2 GPUs) that took the machine code
+from 160 KB to 22 KB and the registers from 256 plus 220 spilled to 128 with
+none spilled, so twice as many groups of pixels run at once, and the shader
+compiles about five times faster. On SwiftShader it renders twice as fast. The
+traversal stack has room for 72 entries; `GpuScene` checks that the scene's
+BVHs fit (the dragon needs 35), and renders on the CPU any scene whose BVHs do not.
 
 CSG trees become small stack programs. Chains of the same operation (a cube
 minus three cylinders, a union of forty spheres) are flattened, so a tree needs
@@ -145,9 +167,11 @@ shapes differ, and soft shadows and anti-aliasing have different noise. CI
 checks both (`web/test/gpu.mjs`, in headless Chromium on SwiftShader, a GPU
 emulated on the CPU): scenes lit by point lights must match the native images
 except on a few edge pixels, and noisy scenes may differ from the native image
-by no more than a second native image with another random seed does. A unit
-test also traces 20,000 rays through the flattened arrays and checks every hit
-against the C++ scene.
+by no more than a second native image with another random seed does. Unit
+tests also trace rays through the flattened arrays, walking the BVHs the way the
+shader does, and check every hit against the C++ scene and the stack against
+the exporter's bound. The shader is also valid for naga, the WGSL compiler of
+Firefox and wgpu.
 
 To build and serve it yourself (Ubuntu 24.04: `apt install emscripten`, or the
 [emsdk](https://emscripten.org/docs/getting_started/downloads.html)):

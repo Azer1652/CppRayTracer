@@ -219,7 +219,24 @@ class GpuRenderer {
     this.gamma = s.gamma;
     this.flush = false;
     this.shown = { split: 0, samples: 0 };
+    // Two bands are kept in flight, so the GPU has the next one while the
+    // page hears about the last; a band's time is then the time between two
+    // completions.
     let rows = Math.min(s.height, 16);
+    const inFlight = [];
+    let lastDone = performance.now();
+    const settle = async () => {
+      const band = inFlight.shift();
+      await band.done;
+      const now = performance.now();
+      const ms = Math.max(0.5, now - Math.max(lastDone, band.submitted));
+      lastDone = now;
+      if (band.full) rows = Math.max(8, Math.min(s.height, Math.round(band.rows * Math.min(4, TARGET_MS / ms) / 8) * 8));
+      if (run !== this.run) return;
+      this.samplesDone = band.samplesAfter;
+      this.requestFrame();
+      if (onProgress) onProgress(band.sample, band.y1 / s.height);
+    };
     for (let sample = 0; sample < s.samples; ++sample) {
       for (let y = 0; y < s.height;) {
         if (run !== this.run) return 'stopped';
@@ -233,19 +250,17 @@ class GpuRenderer {
         pass.setBindGroup(0, this.bindGroup);
         pass.dispatchWorkgroups(Math.ceil(s.width / 8), Math.ceil((y1 - y) / 8));
         pass.end();
-        const start = performance.now();
+        const submitted = performance.now();
         this.device.queue.submit([encoder.finish()]);
         this.shown = y1 === s.height ? { split: 0, samples: sample + 1 } : { split: y1, samples: sample };
-        await this.device.queue.onSubmittedWorkDone();
-        const ms = Math.max(0.5, performance.now() - start);
-        if (y1 - y === rows) rows = Math.max(8, Math.min(s.height, Math.round(rows * Math.min(4, TARGET_MS / ms) / 8) * 8));
+        inFlight.push({ done: this.device.queue.onSubmittedWorkDone(), submitted, rows: y1 - y, full: y1 - y === rows,
+          sample, y1, samplesAfter: this.shown.samples });
         y = y1;
-        if (run !== this.run) return 'stopped';
-        this.samplesDone = this.shown.samples;
-        this.requestFrame();
-        if (onProgress) onProgress(sample, y / s.height);
+        if (inFlight.length === 2) await settle();
       }
     }
+    while (inFlight.length) await settle();
+    if (run !== this.run) return 'stopped';
     this.flush = true;  // the last frame without waiting
     this.requestFrame();
     await this.presenting;

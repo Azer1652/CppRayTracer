@@ -37,6 +37,7 @@ struct GpuScene {
         IntersectionLeaf = 7 // top = top & leaf
     };
     static constexpr int kMaxCsgStack = 4;  // span lists the shader can hold at once
+    static constexpr int kMaxTraversalStack = 72;  // entries of the shader's BVH stack (STACK in trace.wgsl)
     static constexpr uint32_t kNone = 0xffffffffu;
 
     // BVH node, 32 bytes. Interior node (count == 0): `a` is the right child,
@@ -75,6 +76,7 @@ struct GpuScene {
     uint32_t texturesOffset = 0;      // 4 words per texture: first texel, width, height, 0
     uint32_t textureCount = 0;        // texels are packed RGBA8 (red in the low byte)
     int csgStack = 0;                 // deepest stack any CSG program needs
+    int traversalStack = 0;           // BVH stack entries a ray may need (at most kMaxTraversalStack)
     size_t meshCount = 0, triangleCount = 0, csgPrograms = 0;
 
     // Fails (and says why) only for scenes the shader cannot render.
