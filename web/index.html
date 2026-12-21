@@ -45,7 +45,8 @@
         <legend>Rendering</legend>
         <label class="wide">Renderer
           <select id="engine">
-            <option value="gpu">GPU (WebGPU compute shader)</option>
+            <option value="auto">Automatic (whichever is faster)</option>
+            <option value="gpu">GPU (WebGPU compute shaders)</option>
             <option value="cpu">CPU (WebAssembly, one worker per core)</option>
           </select>
           <span id="engine-note" class="note"></span>

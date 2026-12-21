@@ -114,7 +114,7 @@ EMSCRIPTEN_KEEPALIVE double rt_rays() { return g_rays; }
 // Flattens the loaded scene for the WebGPU renderer (see GpuScene.h).
 // Returns 1 on success; rt_message() then holds the camera, the scene
 // settings and the buffer layout as JSON, and rt_gpu_data(i) /
-// rt_gpu_size(i) give the six buffers: nodes, objects, triangles, vertices,
+// rt_gpu_size(i) give the six buffers: nodes, objects, triangles, normals,
 // materials, misc. Returns 0 with {"error": "..."} when the GPU cannot
 // render the scene.
 EMSCRIPTEN_KEEPALIVE int rt_gpu_export() {
@@ -154,8 +154,8 @@ EMSCRIPTEN_KEEPALIVE int rt_gpu_export() {
          << ",\"boundedCount\":" << g.boundedCount << ",\"unboundedCount\":" << g.unboundedCount
          << ",\"lightCount\":" << g.lightCount << ",\"lightsOffset\":" << g.lightsOffset
          << ",\"texturesOffset\":" << g.texturesOffset << ",\"csgOffset\":" << g.csgOffset
-         << ",\"csgStack\":" << g.csgStack << ",\"traversalStack\":" << g.traversalStack << ",\"nodes\":" << g.nodes.size()
-         << ",\"objects\":" << g.objects.size() << ",\"triangles\":" << g.triangleCount
+         << ",\"csgStack\":" << g.csgStack << ",\"csgPrograms\":" << g.csgPrograms << ",\"bvhDepth\":" << g.bvhDepth
+         << ",\"nodes\":" << g.nodes.size() << ",\"objects\":" << g.objects.size() << ",\"triangles\":" << g.triangleCount
          << ",\"meshes\":" << g.meshCount << ",\"textures\":" << g.textureCount << '}';
     g_message = json.str();
     return 1;
@@ -167,7 +167,7 @@ EMSCRIPTEN_KEEPALIVE const void* rt_gpu_data(int which) {
         case 0: return g_gpu->nodes.data();
         case 1: return g_gpu->objects.data();
         case 2: return g_gpu->triangles.data();
-        case 3: return g_gpu->vertices.data();
+        case 3: return g_gpu->normals.data();
         case 4: return g_gpu->materials.data();
         case 5: return g_gpu->misc.data();
     }
@@ -180,7 +180,7 @@ EMSCRIPTEN_KEEPALIVE double rt_gpu_size(int which) {
         case 0: return static_cast<double>(g_gpu->nodes.size() * sizeof(rt::GpuScene::Node));
         case 1: return static_cast<double>(g_gpu->objects.size() * sizeof(rt::GpuScene::Object));
         case 2: return static_cast<double>(g_gpu->triangles.size() * sizeof(uint32_t));
-        case 3: return static_cast<double>(g_gpu->vertices.size() * sizeof(float));
+        case 3: return static_cast<double>(g_gpu->normals.size() * sizeof(float));
         case 4: return static_cast<double>(g_gpu->materials.size() * sizeof(uint32_t));
         case 5: return static_cast<double>(g_gpu->misc.size() * sizeof(uint32_t));
     }

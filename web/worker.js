@@ -81,6 +81,24 @@ function handle(m) {
       api.configure(s.width, s.height, s.samples, s.depth, s.lightSamples, s.shadows ? 1 : 0, 1, s.minWeight, s.seed);
       break;
     }
+    case 'speed': {  // how fast this worker traces rays: tiles from all over the image, for about m.ms ...
+      const s = m.settings;
+      api.configure(s.width, s.height, s.samples, s.depth, s.lightSamples, s.shadows ? 1 : 0, 1, s.minWeight, s.seed);
+      const size = 16, columns = Math.ceil(s.width / size), tiles = columns * Math.ceil(s.height / size);
+      let raysBefore = api.rays(), start = performance.now(), ms = 0, warm = false;
+      for (let i = 0; i < tiles && ms < m.ms; ++i, ms = performance.now() - start) {
+        if (!warm && ms > m.ms / 2) {  // ... after half of that to warm up (the browser is still optimizing the code)
+          warm = true;
+          raysBefore = api.rays();
+          start = performance.now();
+        }
+        const tile = Math.floor(tiles * ((0.5 + i * 0.6180339887) % 1));  // evenly spread, however many
+        const x = tile % columns * size, y = Math.floor(tile / columns) * size;
+        api.tile(x, y, Math.min(x + size, s.width), Math.min(y + size, s.height), 1);
+      }
+      postMessage({ type: 'speed', job: m.job, rays: api.rays() - raysBefore, ms: Math.max(ms, 0.1) });
+      break;
+    }
     case 'tile': {
       const [x0, y0, x1, y1] = m.rect;
       const raysBefore = api.rays();

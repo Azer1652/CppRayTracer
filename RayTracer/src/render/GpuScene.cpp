@@ -46,9 +46,7 @@ public:
 
         // The scene's BVH comes first: node 0 is its root. Its leaves refer
         // to objects through order(), so the objects are stored in that order.
-        if (!bounded.empty()) {
-            for (const Bvh::Node& n : scene.bvh().nodes()) out_.nodes.push_back(node(n.box, n.first, n.count));
-        }
+        if (!bounded.empty() && !addBvh(scene.bvh(), 0)) return false;
         std::vector<const Shape*> top;
         for (uint32_t index : scene.bvh().order()) top.push_back(bounded[index]);
         top.insert(top.end(), unbounded.begin(), unbounded.end());
@@ -59,7 +57,6 @@ public:
             if (!object(*top[i], o)) return false;
             out_.objects[i] = o;
         }
-        if (!checkTraversalStack()) return false;
 
         // misc: lights, CSG programs, texture headers, texels.
         out_.lightsOffset = 0;
@@ -94,16 +91,61 @@ private:
         return false;
     }
 
-    GpuScene::Node node(const AABB& box, uint32_t a, uint32_t count) {
-        GpuScene::Node n{};
+    static void setBox(float (&lo)[3], float (&hi)[3], const AABB& box) {
         const double pad = 1e-6 * (1.0 + std::max(maxAbsComponent(box.lo), maxAbsComponent(box.hi)));
         for (int i = 0; i < 3; ++i) {
-            n.lo[i] = floatDown(box.lo[i], pad);
-            n.hi[i] = floatUp(box.hi[i], pad);
+            lo[i] = floatDown(box.lo[i], pad);
+            hi[i] = floatUp(box.hi[i], pad);
         }
-        n.a = a;
-        n.count = count;
-        return n;
+    }
+
+    // Appends a BVH, whose leaves refer to items itemBase, itemBase + 1, ...
+    // Its root is the first node added. Only interior nodes are stored; they
+    // keep their depth-first order.
+    bool addBvh(const Bvh& bvh, uint32_t itemBase) {
+        const std::vector<Bvh::Node>& in = bvh.nodes();
+        const uint32_t base = static_cast<uint32_t>(out_.nodes.size());
+        std::vector<uint32_t> index(in.size(), GpuScene::kNone);
+        uint32_t interior = 0;
+        for (size_t i = 0; i < in.size(); ++i)
+            if (in[i].count == 0) index[i] = base + interior++;
+        out_.nodes.resize(base + std::max(interior, 1u));
+        for (int i = 0; i < 3; ++i) {  // a box no ray reaches, for a root with a single child
+            out_.nodes[base].lo1[i] = out_.nodes[base].hi1[i] = 1e30f;
+        }
+        auto child = [&](uint32_t i, float (&lo)[3], float (&hi)[3], uint32_t& ref) {
+            const Bvh::Node& n = in[i];
+            setBox(lo, hi, n.box);
+            if (n.count == 0) {
+                ref = index[i];
+                return true;
+            }
+            const uint32_t first = itemBase + n.first;
+            if (n.count > 7 || first >= (1u << 28)) return fail("the scene has too many objects or triangles for the GPU");
+            ref = GpuScene::kLeaf | n.count << 28 | first;
+            return true;
+        };
+        out_.nodes[base].parent = base;
+        if (interior == 0) {
+            GpuScene::Node& root = out_.nodes[base];
+            root.child1 = GpuScene::kLeaf;  // a leaf with nothing in it
+            out_.bvhDepth = std::max(out_.bvhDepth, 1);
+            return child(0, root.lo0, root.hi0, root.child0);
+        }
+        std::vector<int> depth(in.size(), 1);
+        for (uint32_t i = 0; i < in.size(); ++i) {
+            if (in[i].count > 0) continue;
+            const uint32_t left = i + 1, right = in[i].first;
+            GpuScene::Node& n = out_.nodes[index[i]];
+            if (!child(left, n.lo0, n.hi0, n.child0) || !child(right, n.lo1, n.hi1, n.child1)) return false;
+            for (uint32_t c : {left, right}) {
+                depth[c] = depth[i] + 1;
+                if (in[c].count == 0) out_.nodes[index[c]].parent = index[i];
+            }
+            out_.bvhDepth = std::max(out_.bvhDepth, depth[i]);
+        }
+        static_assert(Bvh::kMaxDepth <= GpuScene::kMaxBvhDepth, "the shader must be able to walk every BVH");
+        return true;
     }
 
     static void setTransform(GpuScene::Object& o, const Transform& xf) {
@@ -143,6 +185,10 @@ private:
         return index;
     }
 
+    uint32_t lightFlag(const Material* m) const {
+        return (m ? m : &defaultMaterial_)->transparency > 0 ? GpuScene::kLetsLightThrough : 0u;
+    }
+
     uint32_t texture(const Texture* t) {
         auto it = textureIndex_.find(t);
         if (it != textureIndex_.end()) return it->second;
@@ -153,45 +199,50 @@ private:
     }
 
     // Root node of a mesh file's BVH; the triangles are stored in BVH order.
-    uint32_t meshRoot(const MeshData& m) {
+    bool meshRoot(const MeshData& m, uint32_t& root) {
         auto it = meshRoots_.find(&m);
-        if (it != meshRoots_.end()) return it->second;
-        uint32_t root = GpuScene::kNone;
+        if (it != meshRoots_.end()) {
+            root = it->second;
+            return true;
+        }
+        root = GpuScene::kNone;
         if (!m.bvh.empty()) {
             root = static_cast<uint32_t>(out_.nodes.size());
-            const uint32_t triBase = static_cast<uint32_t>(out_.triangles.size() / 6);
-            const uint32_t vertexBase = static_cast<uint32_t>(out_.vertices.size() / 4);
-            const uint32_t normalBase = vertexBase + static_cast<uint32_t>(m.positions.size());
-            for (const Vec3& p : m.positions) out_.vertices.insert(out_.vertices.end(), {float(p.x), float(p.y), float(p.z), 0.f});
-            for (const Vec3& n : m.normals) out_.vertices.insert(out_.vertices.end(), {float(n.x), float(n.y), float(n.z), 0.f});
+            const uint32_t triBase = static_cast<uint32_t>(out_.triangles.size() / GpuScene::kTriangleWords);
+            const uint32_t normalBase = static_cast<uint32_t>(out_.normals.size() / 4);
+            for (const Vec3& n : m.normals) out_.normals.insert(out_.normals.end(), {float(n.x), float(n.y), float(n.z), 0.f});
             for (uint32_t index : m.bvh.order()) {
                 const MeshData::Triangle& t = m.triangles[index];
-                for (int i = 0; i < 3; ++i) out_.triangles.push_back(vertexBase + t.v[i]);
-                for (int i = 0; i < 3; ++i)
-                    out_.triangles.push_back(t.n[i] >= 0 ? normalBase + static_cast<uint32_t>(t.n[i]) : GpuScene::kNone);
+                const Vec3 p0 = m.positions[t.v[0]];
+                for (int i = 0; i < 3; ++i) {
+                    const Vec3 v = i == 0 ? p0 : m.positions[t.v[i]] - p0;
+                    out_.triangles.insert(out_.triangles.end(),
+                        {bits(v.x), bits(v.y), bits(v.z),
+                         t.n[i] >= 0 ? normalBase + static_cast<uint32_t>(t.n[i]) : GpuScene::kNone});
+                }
             }
-            for (const Bvh::Node& n : m.bvh.nodes())
-                out_.nodes.push_back(node(n.box, n.count > 0 ? triBase + n.first : root + n.first, n.count));
+            if (!addBvh(m.bvh, triBase)) return false;
             ++out_.meshCount;
             out_.triangleCount += m.triangles.size();
         }
         meshRoots_[&m] = root;
-        return root;
+        return true;
     }
 
     bool object(const Shape& shape, GpuScene::Object& o) {
         if (const auto* p = dynamic_cast<const Primitive*>(&shape)) {
             o.kind = static_cast<uint32_t>(p->kind());
             o.material = material(p->material());
+            o.b = lightFlag(p->material());
             setTransform(o, p->transform());
             return true;
         }
         if (const auto* m = dynamic_cast<const Mesh*>(&shape)) {
             o.kind = GpuScene::MeshObject;
             o.material = material(m->material());
-            o.a = meshRoot(m->data());
+            o.b = lightFlag(m->material());
             setTransform(o, m->transform());
-            return true;
+            return meshRoot(m->data(), o.a);
         }
         if (dynamic_cast<const Csg*>(&shape)) {
             CsgNode tree;
@@ -199,7 +250,7 @@ private:
             const int depth = prepare(tree);
             if (depth > GpuScene::kMaxCsgStack)
                 return fail("a BOOL is nested too deeply for the GPU (it needs " + std::to_string(depth) +
-                            " span lists at once; the GPU holds " + std::to_string(GpuScene::kMaxCsgStack) + ")");
+                            " intermediate results at once; the GPU holds " + std::to_string(GpuScene::kMaxCsgStack) + ")");
             out_.csgStack = std::max(out_.csgStack, depth);
             o.kind = GpuScene::CsgObject;
             o.a = static_cast<uint32_t>(csg_.size());
@@ -228,7 +279,7 @@ private:
             GpuScene::Object o{};
             o.kind = static_cast<uint32_t>(p->kind());
             o.material = material(override ? override : p->material());
-            o.b = flip ? 1u : 0u;
+            o.b = (flip ? GpuScene::kFlipped : 0u) | lightFlag(override ? override : p->material());
             setTransform(o, p->transform());
             if (out_.objects.size() >= (1u << 28)) return fail("too many objects for the GPU");
             n.op = -1;
@@ -262,7 +313,7 @@ private:
 
     // Orders the children so the deepest goes first (Sethi-Ullman; at equal
     // depth a combination before a leaf, since leaves are combined without a
-    // stack entry) and returns how many span lists the program needs at once.
+    // stack entry) and returns how many results the program holds at once.
     // The first operand of a difference stays first.
     int prepare(CsgNode& n) {
         if (n.op < 0) return n.depth = 1;
@@ -298,43 +349,6 @@ private:
     std::string& error_;
     Material defaultMaterial_ = Material::wall();
     std::map<const Material*, uint32_t> materials_;
-    // Interior nodes on the longest path from `root` down to a leaf.
-    int depth(uint32_t root) const {
-        int deepest = 0;
-        std::vector<std::pair<uint32_t, int>> todo{{root, 0}};
-        while (!todo.empty()) {
-            const auto [index, d] = todo.back();
-            todo.pop_back();
-            const GpuScene::Node& n = out_.nodes[index];
-            if (n.count > 0) {
-                deepest = std::max(deepest, d);
-            } else {
-                todo.push_back({index + 1, d + 1});
-                todo.push_back({n.a, d + 1});
-            }
-        }
-        return deepest;
-    }
-
-    // The shader walks the scene's BVH and the meshes' with one stack. It goes
-    // on with the nearer child and keeps the farther one, so a path down the
-    // scene's BVH leaves at most one entry per level; a leaf adds up to 4 mesh
-    // instances still to visit, entering a mesh one more entry, and the mesh's
-    // BVH one per level again.
-    bool checkTraversalStack() {
-        int sceneDepth = out_.boundedCount > 0 ? depth(0) : 0;
-        int meshDepth = 0;
-        for (const auto& [mesh, root] : meshRoots_) {
-            if (root != GpuScene::kNone) meshDepth = std::max(meshDepth, depth(root));
-        }
-        out_.traversalStack = sceneDepth + 4 + (out_.meshCount > 0 ? 1 + meshDepth : 0);
-        if (out_.traversalStack > GpuScene::kMaxTraversalStack)
-            return fail("the scene's bounding volume hierarchy is too deep for the GPU (a ray may need " +
-                        std::to_string(out_.traversalStack) + " stack entries; the GPU holds " +
-                        std::to_string(GpuScene::kMaxTraversalStack) + ")");
-        return true;
-    }
-
     std::map<const Texture*, uint32_t> textureIndex_;
     std::vector<const Texture*> textures_;
     std::map<const MeshData*, uint32_t> meshRoots_;

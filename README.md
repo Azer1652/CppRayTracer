@@ -118,46 +118,60 @@ In Chromium it renders about 1.5 times slower than the native build.
 
 ### On the GPU
 
-In browsers with WebGPU the page renders on the GPU instead (the *Renderer*
-setting; `?engine=cpu` in the address chooses the CPU). The C++ code still
-reads the scene: `GpuScene` (`RayTracer/src/render/GpuScene.cpp`) flattens it
-into six arrays the GPU can read: the BVH, the objects with their inverse
-transforms, the triangles and vertices of the meshes (one BVH per mesh, shared
-by its instances), the materials, and the lights, textures and CSG programs.
-`web/trace.wgsl` is the renderer ported to a WGSL compute shader: the same
-intersection code, the same shading, the same CSG with intervals along the ray.
-WGSL has no recursion, so reflected and refracted rays wait on a small stack,
-and every bounce is still clamped as in 2017. Each pass adds one sample per
-pixel to the image, so it sharpens while you watch; a pass is split into bands
-of rows that take a few tens of milliseconds each, which keeps the page
-responsive and the GPU's watchdog quiet. On the GPU the scenes start at fewer
-samples per pixel than on the CPU (16 for the big ones); raise it for a cleaner
-image.
+In browsers with WebGPU the page can render on the GPU instead. The *Renderer*
+setting is *Automatic* by default: a render starts on the GPU, and if it is not
+done soon the page also measures the CPU on the same scene and goes on with the
+faster one (`?engine=gpu` or `?engine=cpu` in the address chooses one). The C++
+code still reads the scene: `GpuScene` (`RayTracer/src/render/GpuScene.cpp`)
+flattens it into six arrays the GPU can read: the BVHs, the objects with their
+inverse transforms, the triangles and normals of the meshes (one BVH per mesh,
+shared by its instances), the materials, and the lights, textures and CSG
+programs. `web/trace.wgsl` is the renderer ported to WGSL compute shaders: the
+same intersection code, the same shading, and every bounce still clamped as in
+2017. The image is sampled one pass after another, so it sharpens while you
+watch.
 
-The first version of the shader was a straight port, and GPUs ran it slowly. A
-GPU runs a shader on 32 or 64 pixels at once and keeps their variables in
-registers; the fewer registers the shader needs, the more groups of pixels it
-can keep in flight to hide memory latency. In the port, shadow rays and the
-other rays each walked the scene, the BVH's leaves and the objects outside it
-each tested objects, and CSG intersected shapes in two places. The compiler
-inlines every call, so the code that intersects a shape was copied eight times
-over: 160 KB of machine code that needed more registers than the GPU has and
-spilled the rest to memory. Now it is built around a single call to `trace`:
-shading is a small state machine that asks for the next ray to trace instead of
-tracing it itself; the scene's BVH and the meshes' BVHs are walked by one loop
-with one stack, nearer child first; shadow rays stop at the first opaque
-surface; and primitives go through the same code as CSG, so the shape code
-appears once. With AMD's compiler (Mesa's, for RDNA2 GPUs) that took the machine code
-from 160 KB to 22 KB and the registers from 256 plus 220 spilled to 128 with
-none spilled, so twice as many groups of pixels run at once, and the shader
-compiles about five times faster. On SwiftShader it renders twice as fast. The
-traversal stack has room for 72 entries; `GpuScene` checks that the scene's
-BVHs fit (the dragon needs 35), and renders on the CPU any scene whose BVHs do not.
+A straight port was slow, on a phone about ten times slower than its CPU. A GPU
+runs 64 or 128 threads in lockstep, each with a handful of registers; what
+does not fit goes to memory, which on a phone is the main memory. So the shader
+is built around that:
 
-CSG trees become small stack programs. Chains of the same operation (a cube
-minus three cylinders, a union of forty spheres) are flattened, so a tree needs
-as many interval lists at once as it has *alternations* of operations, not
-levels; the GPU holds four, which is more than any scene here needs. A scene
+* **Two small kernels instead of one large one.** `traceRays` finds what a ray
+  hits; `shade` works out the next ray a path needs. They take turns over a pool
+  of 65,536 paths kept in a buffer. A path that is done makes room for the next
+  pixel, so threads do not wait for the longest path in their group. When no
+  pixels are left, the paths still going are gathered every few steps, so that
+  the last few do not keep the whole pool running.
+* **No stack for the BVH.** A node holds the boxes of both its children and the
+  index of its parent, and one bit per level remembers whether the farther child
+  is still to be visited. The BVH builder keeps to 32 levels.
+* **No lists for CSG.** The CPU merges lists of intervals along the ray. The
+  shader asks a solid instead whether the ray is inside it just after some time,
+  and before what time that cannot change; it goes from one such time to the
+  next until the answer changes. That needs no arrays at all, and a ray that
+  misses a column never looks at its twenty flutes.
+* **Only what the scene needs.** Scenes without meshes or CSG get a kernel
+  without the code for them.
+* **Work sent ahead**, in batches of about 30 ms, so the GPU never waits for the
+  page.
+
+What that does, according to Mesa's compiler for the Adreno 830 (the GPU of a
+Galaxy S25), and in a test on SwiftShader, a GPU emulated on the CPU:
+
+| | one kernel | two kernels |
+|---|---|---|
+| Instructions to trace a ray | 17,169 (all in one) | 2,231 (+ 4,667 to shade) |
+| Loads and stores to private memory in the code | 3,310 | 0 |
+| Registers | 48 (all there are) | 24 (19 to shade) |
+| Groups of threads a core runs at once | 4 | 8 (10 to shade) |
+| Threads with work to do, Temple / Gallery | 53% / 43% | 94% / 92% |
+| Temple, 320×180, 4 samples, SwiftShader | 20.8 s | 7.2 s |
+| Gallery, 320×180, 4 samples, SwiftShader | 34.2 s | 7.3 s |
+
+CSG trees become small programs. Chains of the same operation (a cube minus
+three cylinders, a union of forty spheres) are flattened, so a tree needs to
+hold as many intermediate results as it has *alternations* of operations, not
+levels; the shader holds four, which is more than any scene here needs. A scene
 that needs more, or that does not fit in the GPU's memory, is rendered on the
 CPU, with a note saying why.
 
@@ -168,10 +182,9 @@ checks both (`web/test/gpu.mjs`, in headless Chromium on SwiftShader, a GPU
 emulated on the CPU): scenes lit by point lights must match the native images
 except on a few edge pixels, and noisy scenes may differ from the native image
 by no more than a second native image with another random seed does. Unit
-tests also trace rays through the flattened arrays, walking the BVHs the way the
-shader does, and check every hit against the C++ scene and the stack against
-the exporter's bound. The shader is also valid for naga, the WGSL compiler of
-Firefox and wgpu.
+tests also trace rays through the flattened arrays with the shader's algorithms
+and check every hit against the C++ scene. The shader is also valid for naga,
+the WGSL compiler of Firefox and wgpu.
 
 To build and serve it yourself (Ubuntu 24.04: `apt install emscripten`, or the
 [emsdk](https://emscripten.org/docs/getting_started/downloads.html)):

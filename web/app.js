@@ -2,7 +2,10 @@
 //  * CPU: a pool of Web Workers (one per core), each with its own WebAssembly
 //    copy of the renderer and the scene, renders the image tile by tile.
 //  * GPU: one worker parses the scene and flattens it (GpuScene.cpp); gpu.js
-//    renders it with a WebGPU compute shader, one sample per pixel per pass.
+//    renders it with WebGPU compute shaders, one sample per pixel per pass.
+// Which of the two is faster depends on the device and the scene. In automatic
+// mode a render starts on the GPU; if it is not done soon, the CPU's speed is
+// measured too, and the faster one goes on.
 // Scenes are written into the workers' in-memory file systems at the same
 // paths they have on the site (scenes/...), so textures and meshes are found
 // exactly as the desktop program finds them.
@@ -35,8 +38,9 @@ let fileVersion = 0;
 
 // ---------------------------------------------------------------- renderer
 const query = new URLSearchParams(location.search);
-let engine = 'cpu';
+let engine = 'cpu';        // what is chosen: auto, gpu or cpu
 let gpu = null;
+const fasterIn = new Map();  // scene path -> 'gpu' or 'cpu', once measured
 let gpuScene = { key: null, info: null };  // the scene the GPU holds
 const gpuReady = (async () => {
   if (query.get('engine') === 'cpu') {
@@ -47,8 +51,8 @@ const gpuReady = (async () => {
     if (navigator.gpu) ui.status.textContent = 'Preparing the GPU renderer…';
     const start = performance.now();
     gpu = await createGpuRenderer();
-    engine = 'gpu';
-    ui.engineNote.textContent = `Rendering on ${gpu.adapterName}.`;
+    engine = query.get('engine') === 'gpu' ? 'gpu' : 'auto';
+    describeEngine();
     console.info(`WebGPU renderer ready in ${Math.round(performance.now() - start)} ms on ${gpu.adapterName}`);
   } catch (error) {
     disableGpu(error.message);
@@ -61,8 +65,13 @@ function disableGpu(why) {
   gpu = null;
   engine = 'cpu';
   ui.engine.value = 'cpu';
-  ui.engine.querySelector('option[value=gpu]').disabled = true;
+  for (const option of ui.engine.options) option.disabled = option.value !== 'cpu';
   ui.engineNote.textContent = `${why.replace(/\.?$/, '.')} The CPU renderer is used instead.`;
+}
+
+function describeEngine(comparison) {
+  ui.engineNote.textContent = engine === 'cpu' ? ''
+    : comparison ?? (engine === 'gpu' ? `Rendering on ${gpu.adapterName}.` : `The GPU is ${gpu.adapterName}.`);
 }
 
 // ------------------------------------------------------------------ workers
@@ -80,7 +89,14 @@ for (let i = 0; i < workerCount; ++i) {
 let jobId = 0;
 let job = null;
 
+let onSpeed = null;  // takes the answer to a 'speed' message, whatever became of the render that asked
+
 function onWorkerMessage(state, m) {
+  if (onSpeed && m.type !== 'loaded' && m.type !== 'tile') {
+    onSpeed(m.type === 'speed' ? m : { rays: 0, ms: 1 });
+    onSpeed = null;
+  }
+  if (m.type === 'speed') return;
   if (m.type === 'fatal') return fail('The renderer could not start: ' + m.message);
   if (!job || m.job !== job.id || job.finished) return;  // from a render that was stopped or replaced
   if (m.type === 'error') return fail('The renderer failed: ' + m.message);
@@ -160,7 +176,8 @@ async function render() {
   }
   if (id !== jobId) return;
   const loadKey = JSON.stringify([path, text, files.map((f) => [f.path, f.version])]);
-  if (engine === 'gpu' && gpu) renderGpu(id, settings, text, path, files, loadKey);
+  const onGpu = gpu && (engine === 'gpu' || (engine === 'auto' && fasterIn.get(current.path) !== 'cpu'));
+  if (onGpu) renderGpu(id, settings, text, path, files, loadKey);
   else renderCpu(id, settings, text, path, files, loadKey);
 }
 
@@ -183,6 +200,7 @@ async function renderGpu(id, settings, text, path, files, loadKey) {
   job = { id, kind: 'gpu', loadKey, info: null, finished: false, start: performance.now(), name: current.name, samples: settings.samples };
   ui.stop.disabled = false;
   ui.download.disabled = true;
+  if (engine === 'auto') describeEngine();
   if (gpuScene.key !== loadKey) {
     setStatus('Loading the scene…', 0);
     const state = workers[0];
@@ -220,21 +238,32 @@ async function renderGpu(id, settings, text, path, files, loadKey) {
   job.start = performance.now();
   const gpuSettings = { width: settings.width, height: settings.height, samples: settings.samples, depth: settings.depth,
     lightSamples: settings.lightSamples, shadows: settings.shadows, gamma: settings.gamma, minWeight: 0.002, seed: 1 };
+  const scene = current.path;
+  let compare = engine === 'auto' && !fasterIn.has(scene);
+  let from = null;  // where to measure the GPU's speed from: not from its first moments
   try {
     const result = await gpu.render(gpuSettings, {
       onFrame: (frame) => {
         if (id === jobId) ctx2d.putImageData(new ImageData(frame.rgba, frame.width, frame.height), 0, 0);
       },
-      onProgress: (sample, fraction) => {
+      onProgress: ({ done, rays, ms }) => {
         if (id !== jobId || job.finished) return;
-        const elapsed = (performance.now() - job.start) / 1000;
-        setStatus(`Sample ${sample + 1} of ${settings.samples} · ${elapsed.toFixed(1)} s · GPU`, (sample + fraction) / settings.samples);
+        const sample = Math.min(settings.samples, Math.floor(done * settings.samples) + 1);
+        setStatus(`Sample ${sample} of ${settings.samples} · ${(ms / 1000).toFixed(1)} s · ` +
+          `GPU, ${(rays / ms / 1000).toFixed(1)} M rays/s`, done);
+        if (!from && ms > COMPARE_AFTER_MS / 3) from = { rays, ms };
+        if (compare && ms > COMPARE_AFTER_MS && ms > from.ms && ms * (1 - done) / Math.max(done, 0.01) > COMPARE_AFTER_MS) {
+          compare = false;
+          compareEngines(id, scene, gpuSettings, (rays - from.rays) / (ms - from.ms) / 1000);
+        }
       },
     });
-    if (id !== jobId || job.finished || result !== 'done') return;
+    if (id !== jobId || job.finished) return;
+    if (job.cpuIsFaster) return renderCpu(id, settings, text, path, files, loadKey);
+    if (result !== 'done') return;
     job.seconds = (performance.now() - job.start) / 1000;
-    job.rays = await gpu.countRays();
-    if (id === jobId) finish('done');
+    job.rays = gpu.rays;
+    finish('done');
   } catch (error) {
     if (id !== jobId) return;
     // The GPU (or its driver) gave up: render on the CPU from now on.
@@ -244,6 +273,31 @@ async function renderGpu(id, settings, text, path, files, loadKey) {
     addMessage('warning', 'The GPU stopped, so this image is rendered on the CPU.');
     renderCpu(id, settings, text, path, files, loadKey);
   }
+}
+
+// Automatic mode, and the GPU needs a while for this scene: holds it for a
+// moment to measure the CPU, and lets the faster one go on. One worker has the
+// scene already; all of them together are not quite as many times as fast.
+const COMPARE_AFTER_MS = 700;
+const WORKER_EFFICIENCY = 0.7;
+async function compareEngines(id, scene, settings, gpuSpeed) {
+  await gpu.hold();
+  const m = id !== jobId || job.finished ? null : await new Promise((resolve) => {
+    onSpeed = resolve;
+    workers[0].configKey = null;
+    workers[0].worker.postMessage({ type: 'speed', job: id, settings: { ...settings, samples: 1 }, ms: 150 });
+  });
+  if (m && id === jobId && !job.finished) {
+    const cpuSpeed = m.rays / m.ms / 1000 * workerCount * WORKER_EFFICIENCY;
+    job.cpuIsFaster = cpuSpeed > gpuSpeed;
+    fasterIn.set(scene, job.cpuIsFaster ? 'cpu' : 'gpu');
+    const [faster, slower] = job.cpuIsFaster ? ['CPU', 'GPU'] : ['GPU', 'CPU'];
+    const [high, low] = job.cpuIsFaster ? [cpuSpeed, gpuSpeed] : [gpuSpeed, cpuSpeed];
+    describeEngine(`The ${faster} is faster for this scene here: about ${high.toPrecision(2)} M rays/s, ` +
+      `against ${low.toPrecision(2)} on the ${slower} (${gpu.adapterName}).`);
+    if (job.cpuIsFaster) gpu.stop();
+  }
+  gpu?.release();
 }
 
 function renderCpu(id, settings, text, path, files, loadKey) {
@@ -440,8 +494,7 @@ function applySceneDefaults(s) {
     ui.width.value = s.width || 512;
     ui.height.value = s.height || 512;
   }
-  // The GPU renders many more samples in the same time; it shows each one as it goes.
-  ui.samples.value = String((engine === 'gpu' ? s.gpuSamples : s.samples) || 4);
+  ui.samples.value = String(s.samples || 4);
   ui.depth.value = String(s.depth ?? 4);
   ui.lightSamples.value = String(s.lightSamples || 1);
 }
@@ -609,7 +662,8 @@ ui.download.addEventListener('click', () => {
 
 ui.engine.addEventListener('change', () => {
   engine = ui.engine.value;
-  if (current) applySceneDefaults(current.settings || {});
+  fasterIn.clear();
+  describeEngine();
   render();
 });
 

@@ -8,7 +8,6 @@ namespace rt {
 namespace {
 constexpr int kBins = 16;
 constexpr uint32_t kMaxLeaf = 4;
-constexpr int kMaxDepth = 60;  // traversal stack holds 64 entries
 }  // namespace
 
 void Bvh::build(const std::vector<AABB>& itemBounds) {
@@ -100,6 +99,15 @@ void Bvh::buildRecursive(uint32_t nodeIndex, uint32_t begin, uint32_t end, const
         return makeLeaf();
     }
     if (mid == begin || mid == end) mid = begin + count / 2;
+    // Near the depth limit, halve instead: then the items always fit below it.
+    const uint64_t room = static_cast<uint64_t>(kMaxLeaf) << (kMaxDepth - 1 - depth);
+    if (mid - begin > room || end - mid > room) {
+        mid = begin + count / 2;
+        const int axis = std::max(bestAxis, 0);
+        std::nth_element(order_.begin() + begin, order_.begin() + mid, order_.begin() + end, [&](uint32_t x, uint32_t y) {
+            return centroids[x][axis] < centroids[y][axis] || (centroids[x][axis] == centroids[y][axis] && x < y);
+        });
+    }
 
     const uint32_t left = static_cast<uint32_t>(nodes_.size());
     nodes_.emplace_back();

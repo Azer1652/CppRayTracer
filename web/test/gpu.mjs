@@ -13,7 +13,8 @@
 //    images with different random seeds: the GPU's image may differ from the
 //    native one by no more than a second native image does.
 //
-// Also checks that a scene the GPU cannot render falls back to the CPU.
+// Also checks that a scene the GPU cannot render falls back to the CPU, and
+// that the automatic mode finds out that this GPU is slower than the CPU.
 //
 //     node web/test/gpu.mjs <site dir> <native raytracer>
 //
@@ -166,7 +167,7 @@ try {
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
   page.on('pageerror', (e) => console.log('[page error]', e.message));
   page.on('console', (m) => { if (m.type() === 'error') console.log('[console]', m.text()); });
-  await page.goto(url + '#classic/Dice.sdl');
+  await page.goto(url + '?engine=gpu#classic/Dice.sdl');
   await page.waitForFunction(() => window.rayTracer && document.querySelector('#engine-note').textContent &&
     document.querySelector('#scene').options.length > 0, null, { timeout: 120000 });
   const engine = await page.evaluate(() => window.rayTracer.engine());
@@ -210,6 +211,14 @@ try {
   const { status, messages } = await renderAndWait(page);
   check(/on \d+ workers?/.test(status) && /nested too deeply/.test(messages),
     `falls back to the CPU: ${status} | ${messages.replace(/\s+/g, ' ')}`);
+
+  console.log('Automatic mode, with an emulated GPU:');
+  await page.goto('about:blank');
+  await page.goto(url + '#Gallery.sdl');
+  await page.waitForFunction(() => window.rayTracer?.finished() > 0, null, { timeout: 300000, polling: 250 });
+  const chosen = await page.$eval('#status', (e) => e.textContent);
+  check(await page.evaluate(() => window.rayTracer.engine()) === 'auto' && /on \d+ workers?/.test(chosen),
+    `goes on with the CPU: ${chosen} | ${await page.$eval('#engine-note', (e) => e.textContent)}`);
 } finally {
   await browser.close();
   server.close();

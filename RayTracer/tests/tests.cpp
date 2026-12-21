@@ -514,7 +514,6 @@ struct Bound {
     uint32_t leaf;
     Vec3 localNormal;
 };
-using List = std::vector<std::pair<Bound, Bound>>;
 
 struct Hit {
     double t = kInf;
@@ -545,97 +544,114 @@ bool leafSpan(const GpuScene::Object& o, const Ray& ray, Bound& in, Bound& out, 
     return true;
 }
 
-List combine(uint32_t op, const List& a, const List& b) {
-    struct Event {
-        Bound bound;
-        bool enter, fromB;
-    };
-    std::vector<Event> events;
-    for (const auto& s : a) events.push_back({s.first, true, false}), events.push_back({s.second, false, false});
-    for (const auto& s : b) events.push_back({s.first, true, true}), events.push_back({s.second, false, true});
-    std::stable_sort(events.begin(), events.end(), [](const Event& x, const Event& y) {
-        if (x.bound.t != y.bound.t) return x.bound.t < y.bound.t;
-        return x.enter && !y.enter;
-    });
-    List out;
-    bool inA = false, inB = false, state = false;
-    Bound current{};
-    for (const Event& e : events) {
-        (e.fromB ? inB : inA) = e.enter;
-        const bool now = op == GpuScene::Union ? (inA || inB) : op == GpuScene::Difference ? (inA && !inB) : (inA && inB);
-        if (now == state) continue;
-        if (now) {
-            current = e.bound;
-        } else if (e.bound.t - current.t > 1e-9) {
-            if (!out.empty() && current.t - out.back().second.t <= 1e-9) out.back().second = e.bound;
-            else out.push_back({current, e.bound});
-        }
-        state = now;
-    }
-    return out;
+// A solid just after time t on the ray: whether the ray is inside it, since
+// when and through which surface, and a time before which that cannot change.
+struct State {
+    bool inside = false;
+    double next = kInf;
+    double since = -kInf;
+    Bound at{};
+};
+
+State leafState(const GpuScene& g, uint32_t leaf, const Ray& ray, double t) {
+    Bound in{}, out{};
+    if (!leafSpan(g.objects[leaf], ray, in, out, leaf)) return {};
+    if (t < in.t) return {false, in.t, -kInf, {}};
+    if (t < out.t) return {true, out.t, in.t, in};
+    return {false, kInf, out.t, out};
 }
 
-List csgSpans(const GpuScene& g, const GpuScene::Object& o, const Ray& ray, size_t& maxStack) {
-    std::vector<List> stack;
+// a & b, with the operands or the result negated for the other operations. The
+// ray cannot enter a & b before it is in both, nor leave it before it leaves
+// one. Where two surfaces coincide, the choice is that of Csg::combine, which
+// handles entries before exits and a before b.
+State combine(uint32_t op, const State& a, const State& b) {
+    const bool isUnion = op == GpuScene::Union, isDifference = op == GpuScene::Difference;
+    const bool inA = a.inside != isUnion, inB = b.inside != (isUnion || isDifference);
+    const bool nextIsA = inA == inB ? (a.next <= b.next) == inA : !inA;
+    const bool sinceIsA = inA == inB ? (inA ? a.since > b.since : a.since < b.since || (a.since == b.since && !isDifference))
+                                     : !inA;
+    return {(inA && inB) != isUnion, (nextIsA ? a : b).next, (sinceIsA ? a : b).since, (sinceIsA ? a : b).at};
+}
+
+struct Stats {
+    size_t csgStack = 0;     // results held at once
+    size_t levels = 0;       // of a BVH, remembered at once
+};
+
+State runProgram(const GpuScene& g, const GpuScene::Object& o, const Ray& ray, double t, bool wasInside, Stats& stats) {
+    std::vector<State> stack;
     for (uint32_t i = o.a; i < o.a + o.b; ++i) {
         const uint32_t word = g.misc[g.csgOffset + i];
         const uint32_t op = word >> 29, leaf = word & ((1u << 29) - 1);
-        auto leafList = [&] {
-            List l;
-            Bound in{}, out{};
-            if (leafSpan(g.objects[leaf], ray, in, out, leaf)) l.push_back({in, out});
-            return l;
-        };
         if (op == GpuScene::Push) {
-            stack.push_back(leafList());
+            stack.push_back(leafState(g, leaf, ray, t));
         } else if (op >= 5) {
-            stack.back() = combine(op - 4, stack.back(), leafList());
+            // The top already decides: outside a in a - b and a & b, inside a in
+            // a | b. (Leaving a - b, b's surface may coincide with a's and win.)
+            if (stack.back().inside == (op == GpuScene::UnionLeaf) && !(wasInside && op == GpuScene::DifferenceLeaf)) continue;
+            stack.back() = combine(op - 4, stack.back(), leafState(g, leaf, ray, t));
         } else {
-            List b = std::move(stack.back());
+            const State b = stack.back();
             stack.pop_back();
             stack.back() = combine(op, stack.back(), b);
+            continue;
         }
-        maxStack = std::max(maxStack, stack.size());
+        stats.csgStack = std::max(stats.csgStack, stack.size());
     }
-    return stack.size() == 1 ? stack.back() : List{};
+    return stack.back();
 }
 
-void testObject(const GpuScene& g, uint32_t index, const Ray& ray, double tmin, Hit& best, size_t& maxStack) {
+void testObject(const GpuScene& g, uint32_t index, const Ray& ray, double tmin, Hit& best, Stats& stats) {
     const GpuScene::Object& o = g.objects[index];
     auto take = [&](const Bound& b) {
-        if (!(b.t > tmin && b.t < best.t)) return false;
         best = Hit{};
         best.t = b.t;
         best.object = b.leaf;
         best.localNormal = b.localNormal;
-        return true;
     };
     if (o.kind <= GpuScene::Plane) {
         Bound in{}, out{};
-        if (leafSpan(o, ray, in, out, index) && !take(in)) take(out);
+        if (!leafSpan(o, ray, in, out, index)) return;
+        const Bound& at = in.t > tmin ? in : out;
+        if (at.t > tmin && at.t < best.t) take(at);
     } else if (o.kind == GpuScene::CsgObject) {
-        for (const auto& s : csgSpans(g, o, ray, maxStack)) {
-            if (take(s.first) || take(s.second) || s.first.t >= best.t) break;
+        // From one time the solid may change to the next, until it does. Looking
+        // a little past each skips slivers and gaps that are rounding errors.
+        State s = runProgram(g, o, ray, tmin, false, stats);
+        const bool inside = s.inside;
+        while (s.next < best.t) {
+            s = runProgram(g, o, ray, s.next + 4e-6 * (1 + std::fabs(s.next)), inside, stats);
+            if (s.inside != inside) {
+                if (s.since < best.t) take(s.at);
+                break;
+            }
         }
     }
+}
+
+double word(const GpuScene& g, size_t i) {
+    float v;
+    std::memcpy(&v, &g.triangles[i], sizeof v);
+    return v;
 }
 
 // Triangles of the mesh object `index`, with the ray in the mesh's space.
 void testTriangles(const GpuScene& g, uint32_t index, const Ray& local, uint32_t first, uint32_t count, double tmin,
                    Hit& best) {
-    auto vertex = [&](uint32_t i) { return Vec3{g.vertices[4 * i], g.vertices[4 * i + 1], g.vertices[4 * i + 2]}; };
     for (uint32_t tri = first; tri < first + count; ++tri) {
-        const uint32_t* v = &g.triangles[6 * tri];
-        const Vec3 p0 = vertex(v[0]), e1 = vertex(v[1]) - p0, e2 = vertex(v[2]) - p0;
+        const size_t w = GpuScene::kTriangleWords * static_cast<size_t>(tri);
+        const Vec3 p0{word(g, w), word(g, w + 1), word(g, w + 2)}, e1{word(g, w + 4), word(g, w + 5), word(g, w + 6)},
+            e2{word(g, w + 8), word(g, w + 9), word(g, w + 10)};
         const Vec3 pv = cross(local.dir, e2);
         const double det = dot(e1, pv);
         if (det == 0) continue;
         const Vec3 tv = local.origin - p0;
         const double u = dot(tv, pv) / det;
         const Vec3 qv = cross(tv, e1);
-        const double w = dot(local.dir, qv) / det;
+        const double v = dot(local.dir, qv) / det;
         const double t = dot(e2, qv) / det;
-        if (u < 0 || u > 1 || w < 0 || u + w > 1 || t <= tmin || t >= best.t) continue;
+        if (u < 0 || u > 1 || v < 0 || u + v > 1 || t <= tmin || t >= best.t) continue;
         best = Hit{};
         best.t = t;
         best.object = index;
@@ -644,90 +660,97 @@ void testTriangles(const GpuScene& g, uint32_t index, const Ray& local, uint32_t
     }
 }
 
-// Where the ray enters a node's box, or infinity if it misses it.
-double boxEntry(const GpuScene::Node& n, const Ray& ray, double tmin, double tmax) {
+// Where the ray enters a box, or infinity if it misses it.
+double boxEntry(const float (&lo)[3], const float (&hi)[3], const Ray& ray, double tmin, double tmax) {
     double t;
-    return AABB{{n.lo[0], n.lo[1], n.lo[2]}, {n.hi[0], n.hi[1], n.hi[2]}}.hit(ray, tmin, tmax, &t) ? t : kInf;
+    return AABB{{lo[0], lo[1], lo[2]}, {hi[0], hi[1], hi[2]}}.hit(ray, tmin, tmax, &t) ? t : kInf;
 }
 
-// Walks the scene's BVH and the meshes' with one stack, as the shader does: on
-// with the nearer child, the farther one kept for later. A leaf's mesh objects
-// wait on the stack, and entering one leaves an entry that restores the world
-// ray. `maxTraversal` is the most entries the stack held.
-Hit intersect(const GpuScene& g, const Ray& ray, double tmin, size_t& maxStack, size_t& maxTraversal) {
-    constexpr uint32_t kMesh = 1u << 30, kInstance = 2u << 30, kRestore = 3u << 30, kTag = 3u << 30;
+// Walks the BVHs without a stack, as the shader does. `trail` has a bit for
+// every level above the current node, the node itself in the lowest: whether
+// its farther child is still to be visited. To go back up, follow the parents
+// to the lowest level with its bit set, and visit the farther child there.
+Hit intersect(const GpuScene& g, const Ray& ray, double tmin, Stats& stats) {
     constexpr uint32_t kNone = GpuScene::kNone;
     Hit best;
-    Ray walked = ray;  // the ray in the space of the BVH being walked
-    uint32_t instance = kNone;
-    std::vector<uint32_t> stack;
-    auto push = [&](uint32_t entry) {
-        stack.push_back(entry);
-        maxTraversal = std::max(maxTraversal, stack.size());
-    };
-    auto visitObjects = [&](uint32_t first, uint32_t count) {
-        for (uint32_t i = first; i < first + count; ++i) {
-            if (g.objects[i].kind == GpuScene::MeshObject) push(kInstance | i);
-            else testObject(g, i, ray, tmin, best, maxStack);
-        }
-    };
-    uint32_t node = g.boundedCount > 0 ? 0 : kNone;
-    bool check = true;  // the node's own box: it may have waited on the stack while best.t shrank
+    Ray walked = ray;                  // the ray in the space of the BVH being walked
+    uint32_t instance = kNone;         // the mesh object whose BVH is being walked
+    uint32_t node = g.boundedCount > 0 ? 0 : kNone, trail = 0;
+    bool fresh = true;                 // first visit of the node, or back for the farther child
+    uint32_t backNode = kNone, backTrail = 0;  // where the scene's BVH goes on after a mesh
+    uint32_t object = 0, objectEnd = 0;        // objects of the leaf still to test
     bool unboundedLeft = g.unboundedCount > 0;
+    size_t level = 0, backLevel = 0;
     for (;;) {
-        if (node == kNone) {
-            if (stack.empty()) {
-                if (!unboundedLeft) break;
-                unboundedLeft = false;
-                visitObjects(g.boundedCount, g.unboundedCount);
+        uint32_t leaf = 0;
+        while (node != kNone && leaf == 0) {
+            const GpuScene::Node& n = g.nodes[node];
+            const double t0 = boxEntry(n.lo0, n.hi0, walked, tmin, best.t), t1 = boxEntry(n.lo1, n.hi1, walked, tmin, best.t);
+            const bool firstIsNearer = t0 <= t1;
+            uint32_t child = kNone;
+            if (fresh) {
+                stats.levels = std::max(stats.levels, ++level);
+                trail = trail << 1 | (t0 < kInf && t1 < kInf ? 1u : 0u);
+                if (std::min(t0, t1) < kInf) child = firstIsNearer ? n.child0 : n.child1;
+            } else {
+                trail &= ~1u;
+                if (std::max(t0, t1) < kInf) child = firstIsNearer ? n.child1 : n.child0;
+            }
+            if (child != kNone && !(child & GpuScene::kLeaf)) {
+                node = child;
+                fresh = true;
                 continue;
             }
-            const uint32_t entry = stack.back();
-            stack.pop_back();
-            if ((entry & kTag) == kRestore) {
-                walked = ray;
-                instance = kNone;
-                continue;
+            if (child != kNone) leaf = child;
+            if (trail == 0) {
+                node = kNone;
+                level = 0;
+            } else {
+                for (; !(trail & 1); trail >>= 1, --level) node = g.nodes[node].parent;
+                fresh = false;
             }
-            if ((entry & kTag) == kInstance) {
-                instance = entry & ~kTag;
-                const GpuScene::Object& o = g.objects[instance];
+        }
+        if (leaf != 0) {
+            const uint32_t first = leaf & 0x0fffffffu, count = leaf >> 28 & 7;
+            if (instance != kNone) testTriangles(g, instance, walked, first, count, tmin, best);
+            else object = first, objectEnd = first + count;
+        }
+        if (instance != kNone) {
+            if (node != kNone) continue;
+            instance = kNone;  // done with the mesh
+            walked = ray;
+            node = backNode;
+            trail = backTrail;
+            fresh = false;
+            level = backLevel;
+        }
+        while (object < objectEnd && instance == kNone) {
+            const uint32_t i = object++;
+            const GpuScene::Object& o = g.objects[i];
+            if (o.kind != GpuScene::MeshObject) {
+                testObject(g, i, ray, tmin, best, stats);
+            } else if (o.a != kNone) {
+                instance = i;
                 walked = Ray(toLocal(o, ray.origin, 1), toLocal(o, ray.dir, 0));
-                push(kRestore);
-                node = o.a == kNone ? kNone : kMesh | o.a;
-            } else {
-                node = entry;
+                backNode = node;
+                backTrail = trail;
+                backLevel = level;
+                node = o.a;
+                trail = 0;
+                fresh = true;
+                level = 0;
             }
-            check = true;
-            continue;
         }
-        const uint32_t tag = node & kTag, index = node & ~kTag;
-        const GpuScene::Node& n = g.nodes[index];
-        if (check && boxEntry(n, walked, tmin, best.t) == kInf) {
-            node = kNone;
-            continue;
-        }
-        check = false;
-        if (n.count == 0) {
-            const uint32_t left = index + 1, right = n.a;
-            const double tl = boxEntry(g.nodes[left], walked, tmin, best.t);
-            const double tr = boxEntry(g.nodes[right], walked, tmin, best.t);
-            if (tl < kInf && tr < kInf) {
-                node = tag | (tl <= tr ? left : right);
-                push(tag | (tl <= tr ? right : left));
-            } else {
-                node = tl < kInf ? tag | left : tr < kInf ? tag | right : kNone;
-            }
-            continue;
-        }
-        node = kNone;
-        if (tag == kMesh) testTriangles(g, instance, walked, n.a, n.count, tmin, best);
-        else visitObjects(n.a, n.count);
+        if (node != kNone || instance != kNone) continue;
+        if (!unboundedLeft) break;
+        unboundedLeft = false;
+        object = g.boundedCount;
+        objectEnd = g.boundedCount + g.unboundedCount;
     }
     if (best.object != kNone && !best.triangle) {
         const GpuScene::Object& o = g.objects[best.object];
         best.worldNormal = normalToWorld(o, best.localNormal);
-        if (o.b == 1 && o.kind <= GpuScene::Plane) best.worldNormal = -best.worldNormal;
+        if (o.b & GpuScene::kFlipped) best.worldNormal = -best.worldNormal;
     }
     return best;
 }
@@ -794,7 +817,7 @@ TEST(gpu_scene_matches_cpu_intersections) {
         for (int i = 0; i < 4; ++i) {
             const GpuScene::Object& leaf = g.objects[code[i] & 0x1fffffff];
             CHECK((code[i] >> 29) == (i == 0 ? GpuScene::Push : GpuScene::DifferenceLeaf));
-            CHECK(leaf.b == (i == 0 ? 0u : 1u));
+            CHECK(leaf.b == (i == 0 ? 0u : GpuScene::kFlipped));
             CHECK_VEC(gpuref::diffuseOf(g, leaf.material), Vec3(0.5, 0.5, 0), 1e-6);
         }
     }
@@ -803,14 +826,14 @@ TEST(gpu_scene_matches_cpu_intersections) {
     // Random rays through the scene hit the same surfaces in both.
     Rng rng(7);
     int hits = 0, mismatches = 0;
-    size_t maxStack = 0, maxTraversal = 0;
+    gpuref::Stats stats;
     for (int i = 0; i < 20000; ++i) {
         const Vec3 origin{rng.uniform() * 24 - 12, rng.uniform() * 10 - 3, rng.uniform() * 24 - 12};
         const Vec3 target{rng.uniform() * 16 - 8, rng.uniform() * 4 - 2, rng.uniform() * 12 - 6};
         const Ray ray(origin, normalize(target - origin));
         SurfaceHit cpu;
         const bool found = scene.intersect(ray, 1e-9, kInf, cpu);
-        const gpuref::Hit ref = gpuref::intersect(g, ray, 1e-9, maxStack, maxTraversal);
+        const gpuref::Hit ref = gpuref::intersect(g, ray, 1e-9, stats);
         bool same = found == (ref.object != GpuScene::kNone);
         if (same && found) {
             ++hits;
@@ -821,16 +844,54 @@ TEST(gpu_scene_matches_cpu_intersections) {
     }
     CHECK(hits > 8000);
     CHECK(mismatches <= 20);  // rays that graze an edge may go either way in single precision
-    CHECK(maxStack == 2);
-    // The shader's one traversal stack never holds more than the exporter allows for.
-    CHECK(maxTraversal >= 2);
-    CHECK(maxTraversal <= static_cast<size_t>(g.traversalStack));
-    CHECK(g.traversalStack <= GpuScene::kMaxTraversalStack);
-    std::printf("  %d hits, %d mismatches, traversal stack %zu of %d\n", hits, mismatches, maxTraversal,
-                g.traversalStack);
+    CHECK(stats.csgStack == 2);
+    CHECK(g.bvhDepth >= 2 && g.bvhDepth <= GpuScene::kMaxBvhDepth);
+    std::printf("  %d hits, %d mismatches\n", hits, mismatches);
 }
 
-TEST(gpu_traversal_stack_stays_within_bound) {
+TEST(gpu_scene_coincident_faces) {
+    // Solids that share faces: which one's material shows is a matter of the
+    // order Csg::combine handles their surfaces in, on the way in and out.
+    const char* ops[] = {"ADD", "SUBSTRACT", "MULTIPLY"};
+    const char* seconds[] = {"BAR{ POSITION(0 0 0.5) MATERIAL(diffuse=0 0.6 0;) }",
+                             "BAR{ POSITION(0 0 1.5) MATERIAL(diffuse=0 0.6 0;) }",
+                             "BAR{ DIMENSIONS(1 0.5 1) POSITION(0 0.5 0) MATERIAL(diffuse=0 0.6 0;) }"};
+    std::string text = "OBJECTS[ CAMERA{ POSITION(0 0 -20) LOOKAT(0 0 0) } LIGHT{ POSITION(0 20 0) }\n";
+    for (int i = 0; i < 9; ++i)
+        text += std::string("BOOL< ") + ops[i / 3] + ": BAR{ MATERIAL(diffuse=0 0 0.6;) } " + seconds[i % 3] + " POSITION(" +
+                std::to_string(4 * (i % 3) - 4) + " " + std::to_string(4 * (i / 3) - 4) + " 0) >\n";
+    Scene scene;
+    parseSceneString(text + "]", ".", scene);
+    GpuScene g;
+    std::string error;
+    CHECK(GpuScene::build(scene, g, error));
+    CHECK(g.csgPrograms == 9);
+    Rng rng(5);
+    int hits = 0, mismatches = 0;
+    gpuref::Stats stats;
+    for (int i = 0; i < 20000; ++i) {
+        // Half of the rays start inside the solids' bounds, to see them from within.
+        const double reach = i % 2 ? 6 : 14;
+        const Vec3 origin{rng.uniform() * 2 * reach - reach, rng.uniform() * 2 * reach - reach, rng.uniform() * 4 - 2 + (i % 2 ? 0 : 9)};
+        const Vec3 target{rng.uniform() * 11 - 5.5, rng.uniform() * 11 - 5.5, rng.uniform() * 2 - 1};
+        const Ray ray(origin, normalize(target - origin));
+        SurfaceHit cpu;
+        const bool found = scene.intersect(ray, 1e-9, kInf, cpu);
+        const gpuref::Hit ref = gpuref::intersect(g, ray, 1e-9, stats);
+        bool same = found == (ref.object != GpuScene::kNone);
+        if (same && found) {
+            ++hits;
+            same = std::fabs(cpu.t - ref.t) <= 1e-4 * (1 + cpu.t) && dot(cpu.normal, ref.worldNormal) > 0.999 &&
+                   length(cpu.material->diffuse - gpuref::diffuseOf(g, g.objects[ref.object].material)) < 1e-6;
+        }
+        if (!same) ++mismatches;
+    }
+    CHECK(hits > 5000);
+    CHECK(mismatches <= 20);
+    std::printf("  %d hits, %d mismatches\n", hits, mismatches);
+}
+
+TEST(gpu_scene_deep_bvhs) {
     // Deeper BVHs than the scene above: a cloud of spheres, and a wavy sheet
     // of triangles placed three times over, so leaves hold several meshes.
     {
@@ -865,19 +926,19 @@ TEST(gpu_traversal_stack_stays_within_bound) {
     std::string error;
     CHECK(GpuScene::build(scene, g, error));
     CHECK(g.triangleCount == 1800);
-    CHECK(g.traversalStack > 10);
-    CHECK(g.traversalStack <= GpuScene::kMaxTraversalStack);
+    CHECK(g.bvhDepth > 8);
+    CHECK(g.bvhDepth <= GpuScene::kMaxBvhDepth);
 
     Rng rng(11);
     int hits = 0, mismatches = 0;
-    size_t maxStack = 0, maxTraversal = 0;
+    gpuref::Stats stats;
     for (int i = 0; i < 5000; ++i) {
         const Vec3 origin{rng.uniform() * 30 - 15, rng.uniform() * 30 - 15, rng.uniform() * 30 - 15};
         const Vec3 target{rng.uniform() * 8 - 4, rng.uniform() * 8 - 4, rng.uniform() * 8 - 4};
         const Ray ray(origin, normalize(target - origin));
         SurfaceHit cpu;
         const bool found = scene.intersect(ray, 1e-9, kInf, cpu);
-        const gpuref::Hit ref = gpuref::intersect(g, ray, 1e-9, maxStack, maxTraversal);
+        const gpuref::Hit ref = gpuref::intersect(g, ray, 1e-9, stats);
         bool same = found == (ref.object != GpuScene::kNone);
         if (same && found) {
             ++hits;
@@ -887,10 +948,35 @@ TEST(gpu_traversal_stack_stays_within_bound) {
     }
     CHECK(hits > 1000);
     CHECK(mismatches <= 10);
-    CHECK(maxTraversal > 6);
-    CHECK(maxTraversal <= static_cast<size_t>(g.traversalStack));
-    std::printf("  %d hits, %d mismatches, traversal stack %zu of %d\n", hits, mismatches, maxTraversal,
-                g.traversalStack);
+    CHECK(stats.levels > 6);
+    CHECK(stats.levels <= static_cast<size_t>(g.bvhDepth));
+    std::printf("  %d hits, %d mismatches; went down %zu of %d levels\n", hits, mismatches, stats.levels, g.bvhDepth);
+}
+
+TEST(bvh_depth_is_bounded) {
+    // Boxes at exponentially growing distances make the area heuristic split
+    // off one at a time; without a limit the tree would be 200 levels deep.
+    std::vector<AABB> boxes;
+    double x = 1;
+    for (int i = 0; i < 200; ++i, x *= 1.5) boxes.push_back({{x, 0, 0}, {x * 1.01, 1, 1}});
+    Bvh bvh;
+    bvh.build(boxes);
+    const std::vector<Bvh::Node>& nodes = bvh.nodes();
+    std::vector<int> depth(nodes.size(), 0);
+    int deepest = 0;
+    size_t items = 0;
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        if (nodes[i].count > 0) {
+            CHECK(nodes[i].count <= 4);
+            items += nodes[i].count;
+            continue;
+        }
+        depth[i + 1] = depth[nodes[i].first] = depth[i] + 1;
+        deepest = std::max(deepest, depth[i] + 1);
+    }
+    CHECK(items == boxes.size());
+    CHECK(deepest > 16);
+    CHECK(deepest <= Bvh::kMaxDepth);
 }
 
 TEST(gpu_scene_rejects_too_deep_csg) {

@@ -13,6 +13,9 @@ namespace rt {
 
 class Bvh {
 public:
+    // Levels of interior nodes, at most. The GPU remembers one bit per level.
+    static constexpr int kMaxDepth = 32;
+
     struct Node {
         AABB box;
         uint32_t first = 0;  // leaf: first index into order(); interior: index of right child
